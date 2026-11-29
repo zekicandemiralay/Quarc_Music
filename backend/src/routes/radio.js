@@ -2,7 +2,7 @@ const express = require('express');
 const router = express.Router();
 const { v4: uuidv4 } = require('uuid');
 const { searchAndDownload, downloadAudioWithRetry } = require('../services/ytdlp');
-const { cleanTitle, primaryArtist, normalizeWords } = require('../services/textClean');
+const { cleanTitle, primaryArtist, songMatchKey } = require('../services/textClean');
 const { relatedTracks, lastFailureReason } = require('../services/ytmusic');
 const { getDb, setSongVideoId } = require('../db');
 const { scanFile } = require('../services/scanner');
@@ -172,13 +172,8 @@ router.get('/suggestions', async (req, res) => {
   }
 });
 
-// Compare the way a listener would, not the way a string comparison does:
-// case, diacritics, punctuation and spacing all differ freely between a
-// suggestion's name and the tags on a file already sitting in the library
-// ("Elbet Birgün" / "Elbet Bir Gün").
-function libraryKey(artist, title) {
-  return `${normalizeWords(primaryArtist(artist)).join('')}::${normalizeWords(cleanTitle(title)).join('')}`;
-}
+// See textClean.songMatchKey — null means "can't tell" and never matches.
+const libraryKey = songMatchKey;
 
 // Radio additions are permanent, so over time the library accumulates exactly
 // the songs radio likes to suggest — and re-downloading one costs a minute of
@@ -203,6 +198,7 @@ function findInLibrary(db, { artist, title, videoId }) {
   }
 
   const want = libraryKey(artist, title);
+  if (!want) return null;
   const hit = db.prepare('SELECT id, artist, title FROM songs').all()
     .find((r) => libraryKey(r.artist, r.title) === want);
   return hit ? db.prepare(SONG_FOR_CLIENT).get(hit.id) : null;

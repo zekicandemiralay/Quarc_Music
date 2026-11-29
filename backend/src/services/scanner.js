@@ -6,11 +6,18 @@ const { getDb } = require('../db');
 
 const AUDIO_EXTS = new Set(['.mp3', '.flac', '.wav', '.ogg', '.m4a', '.opus', '.aac']);
 
+// Work folders the downloader keeps inside the music directory: in-progress
+// downloads (.importing) and "Download again" copies waiting to replace a song's
+// file (.redownload). Never library songs — a rescan that indexed one would add
+// a duplicate pointing at a file that is about to move or vanish.
+const INTERNAL_DIRS = new Set(['.importing', '.redownload']);
+
 function walkDir(dir) {
   const files = [];
   if (!fs.existsSync(dir)) return files;
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     const fullPath = path.join(dir, entry.name);
+    if (entry.isDirectory() && INTERNAL_DIRS.has(entry.name)) continue;
     if (entry.isDirectory()) {
       files.push(...walkDir(fullPath));
     } else if (AUDIO_EXTS.has(path.extname(entry.name).toLowerCase())) {
@@ -76,6 +83,21 @@ async function scanFile(filepath) {
   }
 }
 
+// After a song's file has been replaced by a fresh copy ("Download again"):
+// re-read what can differ between two copies of the same recording — its
+// length and whether it carries cover art — and where it now lives. The song
+// keeps its identity (id, title/artist/album, playlists, likes, history,
+// lyrics); scanFile can't be used for this, since it returns an existing row
+// for a known path without looking at the file again.
+async function refreshSongFile(id, filepath) {
+  const db = getDb();
+  const meta = await mm.parseFile(filepath, { duration: true, skipCovers: false });
+  const hasCover = !!(meta.common.picture && meta.common.picture.length > 0);
+  db.prepare('UPDATE songs SET filepath = ?, filename = ?, duration = ?, has_cover = ? WHERE id = ?')
+    .run(filepath, path.basename(filepath), meta.format.duration || 0, hasCover ? 1 : 0, id);
+  return db.prepare('SELECT * FROM songs WHERE id = ?').get(id);
+}
+
 async function scanMusicDir(dir) {
   const files = walkDir(dir);
   const db = getDb();
@@ -96,4 +118,4 @@ async function scanMusicDir(dir) {
   return count;
 }
 
-module.exports = { scanMusicDir, scanFile };
+module.exports = { scanMusicDir, scanFile, refreshSongFile };

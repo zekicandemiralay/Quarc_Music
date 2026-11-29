@@ -12,42 +12,8 @@ const { asyncRoute } = require('../lib/asyncRoute');
 
 const MUSIC_DIR = process.env.MUSIC_DIR || '/music';
 
-// In-process cover art cache — avoids re-parsing the full audio file on every
-// request.
-//
-// Bounded by BYTES, not entry count, because cover sizes vary by more than an
-// order of magnitude: files downloaded since the thumbnail change carry a
-// ~18KB JPEG, but anything older (or imported from elsewhere) can hold a
-// 500KB+ PNG. An unbounded Map warmed with every cover in the library —
-// which is what this used to be — therefore has no predictable ceiling at
-// all; it is however large the library's artwork happens to add up to, held
-// resident forever. Least-recently-used entries are dropped once the budget
-// is reached, which for a music player is a good proxy for what nobody is
-// looking at.
-const COVER_CACHE_BUDGET = Number(process.env.COVER_CACHE_MB || 192) * 1024 * 1024;
-
-const coverCache = new Map(); // insertion order == LRU order; re-set on read
-let coverCacheBytes = 0;
-
-function cacheCover(id, entry) {
-  if (coverCache.has(id)) coverCacheBytes -= coverCache.get(id).data.length;
-  coverCache.set(id, entry);
-  coverCacheBytes += entry.data.length;
-  // Map iterates in insertion order, so the first key is the coldest.
-  while (coverCacheBytes > COVER_CACHE_BUDGET && coverCache.size > 1) {
-    const oldest = coverCache.keys().next().value;
-    coverCacheBytes -= coverCache.get(oldest).data.length;
-    coverCache.delete(oldest);
-  }
-}
-
-function readCover(id) {
-  const entry = coverCache.get(id);
-  if (!entry) return null;
-  coverCache.delete(id); // re-insert so it counts as recently used
-  coverCache.set(id, entry);
-  return entry;
-}
+// In-process cover art cache (byte-bounded LRU) — see lib/coverCache.js.
+const { cacheCover, readCover, hasCover, coverCacheStats } = require('../lib/coverCache');
 
 // Warm the cache at startup so the first user request is never slow.
 // Runs in the background with a small concurrency limit to avoid hammering the
@@ -59,12 +25,13 @@ async function warmCoverCache() {
     const songs = db.prepare('SELECT id, filepath FROM songs WHERE has_cover = 1').all();
     const BATCH = 8;
     for (let i = 0; i < songs.length; i += BATCH) {
-      if (coverCacheBytes >= COVER_CACHE_BUDGET) {
-        console.log(`Cover cache warm-up stopped at the ${Math.round(COVER_CACHE_BUDGET / 1048576)}MB budget — ${coverCache.size}/${songs.length} covers loaded`);
+      const stats = coverCacheStats();
+      if (stats.bytes >= stats.budget) {
+        console.log(`Cover cache warm-up stopped at the ${Math.round(stats.budget / 1048576)}MB budget — ${stats.count}/${songs.length} covers loaded`);
         return;
       }
       await Promise.all(songs.slice(i, i + BATCH).map(async (s) => {
-        if (coverCache.has(s.id)) return;
+        if (hasCover(s.id)) return;
         try {
           const meta = await mm.parseFile(s.filepath, { skipCovers: false });
           const pic = meta.common.picture?.[0];
@@ -72,7 +39,8 @@ async function warmCoverCache() {
         } catch {}
       }));
     }
-    console.log(`Cover cache warmed — ${coverCache.size} covers, ${Math.round(coverCacheBytes / 1048576)}MB`);
+    const done = coverCacheStats();
+    console.log(`Cover cache warmed — ${done.count} covers, ${Math.round(done.bytes / 1048576)}MB`);
   } catch (err) {
     console.error('Cover cache warm-up failed:', err.message);
   }

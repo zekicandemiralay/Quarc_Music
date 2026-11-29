@@ -322,8 +322,36 @@ YT=$(api --max-time 30 -b "$COOKIE" "${BASE}/api/youtube/search?q=test&limit=1")
 if echo "$YT" | grep -qE '^\[|\{\}'; then
   YT_COUNT=$(echo "$YT" | python3 -c "import sys,json; print(len(json.load(sys.stdin)))" 2>/dev/null || echo "?")
   pass "GET /api/youtube/search → ${YT_COUNT} result(s)"
+  # Every result says what the library already has, so the app can show a video
+  # that's already downloaded as such instead of offering to download it twice.
+  YT_MARKED=$(echo "$YT" | python3 -c "import sys,json; r=json.load(sys.stdin); print('yes' if r and all('inLibrary' in v and 'similar' in v for v in r) else ('none' if not r else 'no'))" 2>/dev/null || echo "?")
+  if [ "$YT_MARKED" = "yes" ]; then
+    pass "GET /api/youtube/search → results are marked inLibrary / similar"
+  elif [ "$YT_MARKED" = "none" ]; then
+    info "GET /api/youtube/search → no results to check the library markers on"
+  else
+    fail "GET /api/youtube/search → results lack the inLibrary / similar markers (duplicate downloads possible again)"
+  fi
 else
   warn "GET /api/youtube/search → unexpected (VPN may be slow): ${YT:0:80}"
+fi
+
+# A video that's already in the library must never be downloaded a second time:
+# the server answers with a job that's already done, pointing at the existing
+# song (so even an old app shows it as finished). Uses a library song that came
+# from YouTube; nothing is downloaded. (It does add one "done" row to the
+# download history each run.)
+DUP_VIDEO=$(api -b "$COOKIE" "${BASE}/api/music" | python3 -c "import sys,json; s=[x for x in json.load(sys.stdin) if x.get('video_id')]; print(s[0]['video_id'] if s else '')" 2>/dev/null || echo "")
+if [ -n "$DUP_VIDEO" ]; then
+  DUP_DL=$(api -b "$COOKIE" -X POST "${BASE}/api/youtube/download" -H "Content-Type: application/json" -d "{\"videoId\":\"${DUP_VIDEO}\",\"title\":\"test.sh duplicate check\"}")
+  DUP_OK=$(echo "$DUP_DL" | python3 -c "import sys,json; d=json.load(sys.stdin); s=d.get('song') or {}; print('yes' if d.get('existing') is True and d.get('jobId') and s.get('id') and 'filepath' not in s else 'no')" 2>/dev/null || echo "no")
+  if [ "$DUP_OK" = "yes" ]; then
+    pass "POST /api/youtube/download for a video already in the library → existing song, no second download"
+  else
+    fail "POST /api/youtube/download re-downloads a video already in the library: ${DUP_DL:0:160}"
+  fi
+else
+  info "Duplicate-download check skipped — no library song has a YouTube video id yet"
 fi
 
 YT_STATUS=$(api -b "$COOKIE" "${BASE}/api/youtube/download/status/nonexistent-id")

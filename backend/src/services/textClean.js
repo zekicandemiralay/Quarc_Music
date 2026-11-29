@@ -115,4 +115,30 @@ function wordOverlap(wordsA, wordsB) {
   return wordsA.filter((w) => setB.has(w)).length / wordsA.length;
 }
 
-module.exports = { cleanTitle, matchTitle, cleanArtist, primaryArtist, normalizeWords, wordOverlap };
+// "Is this the same song as one already in the library?" — compared the way a
+// listener would, not the way a string comparison does: case, diacritics,
+// punctuation and spacing all differ freely between a suggestion's name and the
+// tags on a file ("Elbet Birgün" / "Elbet Bir Gün"). One artist (the first
+// credited) and the title with only its noise asides dropped, so "(Live)" or
+// "(Acoustic)" still make it a different key.
+//
+// Unicode-aware on purpose. This used to be built from normalizeWords, which
+// drops every non-ASCII letter — so ANY Cyrillic, Greek, Arabic or CJK title
+// and artist reduced to the same empty key "::", and radio's "do we already
+// have this?" check could hand back an unrelated song in that script. A key with
+// an empty artist or title part is no key at all: returns null, which callers
+// treat as "can't tell", never as a match.
+function matchKeyPart(s) {
+  return (s || '')
+    .normalize('NFD').replace(/[̀-ͯ]/g, '')
+    .replace(/[İIı]/g, 'i')
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, '');
+}
+function songMatchKey(artist, title) {
+  const a = matchKeyPart(primaryArtist(artist));
+  const t = matchKeyPart(cleanTitle(title));
+  return a && t ? `${a}::${t}` : null;
+}
+
+module.exports = { cleanTitle, matchTitle, cleanArtist, primaryArtist, normalizeWords, wordOverlap, songMatchKey };
