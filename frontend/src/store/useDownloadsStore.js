@@ -1,6 +1,8 @@
 import { create } from 'zustand';
-import usePlayerStore from './playerStore';
+import usePlayerStore, { forgetSongAudio } from './playerStore';
 import useUserDataStore from './userDataStore';
+import useOfflineStore from './useOfflineStore';
+import { playFromYouTube } from '../lib/youtubePreview';
 
 // The actual download is a genuine server-side job (backend/src/routes/
 // youtube.js fires it and responds immediately) — it already keeps running
@@ -45,7 +47,7 @@ function persist(jobs) {
     const active = jobs.filter((j) => j.status === 'pending' || j.status === 'downloading');
     localStorage.setItem(LS_KEY, JSON.stringify(active.map((j) => ({
       jobId: j.jobId, videoId: j.videoId, title: j.title, then: j.then ?? null, startedAt: j.startedAt ?? null,
-      playlistId: j.playlistId ?? null, playlistName: j.playlistName ?? null,
+      playlistId: j.playlistId ?? null, playlistName: j.playlistName ?? null, replace: !!j.replace,
     }))));
   } catch {}
 }
@@ -59,12 +61,19 @@ const useDownloadsStore = create((set, get) => ({
 
   // then: null (just download) | 'play' | 'queue' | 'playlist'
   // extra: for 'playlist', { playlistId, playlistName } — the name is kept on the
-  // job so the progress line can say where it's going even if it's renamed later
+  // job so the progress line can say where it's going even if it's renamed later.
+  //   replace: true — "Download again": renews the file of a song already made
+  //   from this video (see routes/youtube.js).
+  //   existing: true — the server answered that this video was already in the
+  //   library, so nothing was downloaded (the card says "In your library").
   startJob: (jobId, videoId, title, then = null, extra = {}) => {
     set((s) => {
-      const jobs = [...s.jobs.filter((j) => j.jobId !== jobId), {
+      // One entry per video: a new job (e.g. "Download again" after a finished
+      // one) supersedes the old entry, which would otherwise keep being shown.
+      const jobs = [...s.jobs.filter((j) => j.jobId !== jobId && j.videoId !== videoId), {
         jobId, videoId, title, status: 'pending', progress: 0, songId: null, error: null,
         then, playlistId: extra.playlistId ?? null, playlistName: extra.playlistName ?? null,
+        replace: !!extra.replace, existing: !!extra.existing,
         startedAt: Date.now(), handled: false,
       }];
       persist(jobs);
@@ -76,7 +85,7 @@ const useDownloadsStore = create((set, get) => ({
   // Carries out the job's `then` once its song exists. `queue` with nothing
   // loaded in the player has nothing to queue behind — adding it would leave
   // the app silent with the song parked in a list, so it just plays instead.
-  _runThen: async ({ then, songId, playlistId }) => {
+  _runThen: async ({ then, songId, playlistId, videoId }) => {
     try {
       const r = await fetch(`/api/music/${songId}`);
       if (!r.ok) return;
@@ -102,12 +111,31 @@ const useDownloadsStore = create((set, get) => ({
       const kind = then === 'play' || !player.currentSong ? 'playing' : 'queued';
       if (kind === 'playing') {
         // Same entry as "Play now" on the finished card: a free library play,
-        // so it uses the library group's remembered Shuffle/Radio settings.
-        await player.playSong(song, null, 0, 'single', 'Your Library');
+        // so it uses the library group's remembered Shuffle/Radio settings —
+        // continuing from the preview's position if you were watching it.
+        await playFromYouTube(song, videoId);
       } else {
         player.addToQueue(song);
       }
       get()._notify(kind, song.title);
+    } catch {}
+  },
+
+  // After "Download again": this device may still hold the old (broken) audio —
+  // in memory from an earlier play, or saved for offline use. Drop the first and
+  // refresh the second, so what plays from now on is the new file.
+  _afterReplace: async (songId) => {
+    forgetSongAudio(songId);
+    try {
+      const r = await fetch(`/api/music/${songId}`);
+      if (!r.ok) return;
+      const song = await r.json();
+      const offline = useOfflineStore.getState();
+      if (offline.cachedIds.has(song.id)) {
+        await offline.removeSong(song.id);
+        useOfflineStore.getState().cacheSong(song);
+      }
+      get()._notify('replaced', song.title);
     } catch {}
   },
 
@@ -139,19 +167,25 @@ const useDownloadsStore = create((set, get) => ({
         // polls overlap (a slow response + the next interval tick) and both
         // see 'done'.
         let claimed = null;
+        let replaced = null;
         set((s) => {
           const jobs = s.jobs.map((j) => {
             if (j.jobId !== jobId) return j;
             const next = { ...j, status: d.status, progress: d.progress, songId: d.song_id ?? j.songId, error: d.error ?? j.error };
             if (d.status === 'done' && next.songId && next.then && !j.handled) {
               next.handled = true;
-              if (j.startedAt && Date.now() - j.startedAt < THEN_MAX_AGE_MS) claimed = { then: next.then, songId: next.songId, playlistId: next.playlistId };
+              if (j.startedAt && Date.now() - j.startedAt < THEN_MAX_AGE_MS) claimed = { then: next.then, songId: next.songId, playlistId: next.playlistId, videoId: next.videoId };
+            }
+            if (d.status === 'done' && next.songId && j.replace && !j.replaceHandled) {
+              next.replaceHandled = true;
+              replaced = next.songId;
             }
             return next;
           });
           persist(jobs);
           return { jobs };
         });
+        if (replaced) get()._afterReplace(replaced);
         if (claimed) get()._runThen(claimed);
         if (d.status === 'done' || d.status === 'error' || d.status === 'cancelled') {
           clearInterval(pollers.get(jobId));

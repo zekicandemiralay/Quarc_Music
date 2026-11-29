@@ -160,6 +160,15 @@ function pruneCache(keepIds) {
   }
 }
 
+// Drops whatever audio of this song is held in memory, so the next play fetches
+// it fresh. For "Download again": the song's file has just been replaced, and
+// a copy cached before that would otherwise keep playing the old (broken) one.
+function forgetSongAudio(songId) {
+  const url = blobCache.get(songId);
+  if (url) { URL.revokeObjectURL(url); blobCache.delete(songId); }
+  blobFetching.delete(songId);
+}
+
 // Returns a Promise for the full song's blob URL, deduped — multiple callers
 // (prebuffering + the quick-start handoff below) share the same in-flight
 // fetch instead of downloading the file twice.
@@ -363,6 +372,19 @@ function cancelPendingRestoreSeek() {
   pendingRestoreSeek = null;
 }
 
+// A fresh play that should begin partway in rather than at 0:00 — continuing a
+// song from the second its YouTube preview was paused at (see
+// lib/youtubePreview.js). Applied once the new source knows its length
+// ('loadedmetadata'), i.e. before anything is heard. Tracked like the two
+// pending positions above so playing something else, or the user seeking,
+// cancels it instead of it landing on the wrong song or overriding the user.
+let pendingStartAt = null;
+function cancelPendingStartAt() {
+  if (!pendingStartAt) return;
+  audio.removeEventListener('loadedmetadata', pendingStartAt);
+  pendingStartAt = null;
+}
+
 // Seek buttons on iOS appear when seekforward/seekbackward handlers are registered,
 // NOT from calling setPositionState — so we still skip those handlers below.
 const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent);
@@ -472,7 +494,9 @@ const usePlayerStore = create((set, get) => ({
   // Set on every deliberate play; preserved while advancing through a queue.
   seedSong: null,
 
-  playSong: async (song, queue = null, queueIndex = 0, context, contextLabel, navigating = false) => {
+  // startAt (seconds, optional): begin partway in instead of at 0:00 — used to
+  // continue a song from where its YouTube preview was (lib/youtubePreview.js).
+  playSong: async (song, queue = null, queueIndex = 0, context, contextLabel, navigating = false, startAt = 0) => {
     const state = get();
     // Proactively, before anything else — see takeOverFromInternetRadio()'s
     // own comment for why this can't just wait for this audio element's
@@ -482,11 +506,13 @@ const usePlayerStore = create((set, get) => ({
     // restored from last session — means start it fresh, not at the restored
     // timestamp. Only resume() (below) should honour that saved position.
     cancelPendingRestoreSeek();
+    cancelPendingStartAt();
+    const start = startAt > 0 ? startAt : 0;
     if (state.currentSong?.id === song.id) {
-      // Re-clicking the current song restarts it from the beginning
-      audio.currentTime = 0;
+      // Re-clicking the current song restarts it (from the start position, if one was given)
+      audio.currentTime = start;
       audio.play().catch(() => {});
-      set({ currentTime: 0 });
+      set({ currentTime: start });
       return;
     }
     cancelPendingDeepSeek(); // starting a different song — don't let a stale seek target leak into it
@@ -559,8 +585,23 @@ const usePlayerStore = create((set, get) => ({
     resolveNextSrc(song, networkSrc, (src) => {
       if (get().currentSong?.id !== song.id) return; // superseded while resolving
       audio.src = src;
+      if (start > 0) {
+        // Position the new source before it's heard. Setting currentTime this
+        // early is honoured as the start position by most browsers; the
+        // 'loadedmetadata' listener makes sure of it where it isn't.
+        try { audio.currentTime = start; } catch {}
+        pendingStartAt = () => {
+          if (Math.abs(audio.currentTime - start) > 0.5) audio.currentTime = start;
+          cancelPendingStartAt();
+        };
+        audio.addEventListener('loadedmetadata', pendingStartAt);
+        set({ currentTime: start });
+      }
       audio.play().catch(() => set({ isPlaying: false }));
-      if (src === networkSrc && document.visibilityState !== 'hidden') quickStart(song.id);
+      // quickStart plays the first ~15-20s from a small chunk while the full
+      // file loads — no use when starting partway in: the chunk wouldn't cover
+      // the position, and seeking past its end is exactly what clamps.
+      if (src === networkSrc && start === 0 && document.visibilityState !== 'hidden') quickStart(song.id);
     });
     deferUntilPlaying(() => {
       schedulePreload(finalQueue, finalIndex);
@@ -575,6 +616,7 @@ const usePlayerStore = create((set, get) => ({
         if (!blob || usePlayerStore.getState().currentSong?.id !== song.id) return;
         if (navigator.onLine && audio.readyState >= 2) return; // stream already buffering — don't disrupt
         if (pendingDeepSeek) return; // a deep seek's own source swap is already in flight — don't fight it
+        if (pendingStartAt) return; // starting partway in: the swap would read back 0:00 before the position is applied
         const blobUrl = URL.createObjectURL(blob);
         const t = audio.currentTime;
         const wasPlaying = !audio.paused;
@@ -641,6 +683,7 @@ const usePlayerStore = create((set, get) => ({
       // call — see takeOverFromInternetRadio()'s comment.
       takeOverFromInternetRadio();
       cancelPendingDeepSeek(); // starting a different song — don't let a stale seek target leak into it
+      cancelPendingStartAt();
       cancelPendingRestoreSeek();
       // Save current song to history (playSong normally does this but is bypassed here)
       if (!goingBack) {
@@ -776,6 +819,7 @@ const usePlayerStore = create((set, get) => ({
     // entirely and leave the FIRST seek's pending listener as the one that
     // ends up firing, applying the wrong (earlier) target position.
     cancelPendingDeepSeek();
+    cancelPendingStartAt(); // the user's own seek wins over a pending start position
     // Clears a stale "waiting for radio" flag — see resume() above for why:
     // seeking on the current song (e.g. rewinding to replay it after it
     // ended) means the user is actively taking control back, not waiting
@@ -1178,5 +1222,5 @@ try {
   }
 } catch {}
 
-export { schedulePreload, startPrebuffering };
+export { schedulePreload, startPrebuffering, forgetSongAudio };
 export default usePlayerStore;

@@ -11,6 +11,7 @@ const MESSAGE = {
   queued: 'youtube.noticeQueued',
   playlist: 'youtube.noticePlaylist',
   playlistGone: 'youtube.noticePlaylistGone', // the chosen playlist was deleted mid-download
+  replaced: 'youtube.noticeReplaced', // "Download again" finished
 };
 
 export default function DownloadNotice() {

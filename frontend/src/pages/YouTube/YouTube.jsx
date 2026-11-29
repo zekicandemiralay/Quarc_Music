@@ -6,6 +6,7 @@ import { useTranslation } from 'react-i18next';
 import useUserDataStore from '../../store/userDataStore';
 import usePlayerStore from '../../store/playerStore';
 import useDownloadsStore from '../../store/useDownloadsStore';
+import { playFromYouTube, registerPreview, createPreviewTracker } from '../../lib/youtubePreview';
 
 function fmtDur(s) {
   if (!s) return '';
@@ -91,7 +92,11 @@ function PlaylistPicker({ onSelect, onClose, anchorRef, heading }) {
   );
 }
 
-function DownloadBtn({ videoId, title }) {
+// existingSong: this exact video is already in the library (from the search
+// result, see routes/youtube.js) — shown like a finished download, with no
+// download buttons. similarSong: a song with the same artist and title is there,
+// probably from another upload — just a hint; downloading stays possible.
+function DownloadBtn({ videoId, title, existingSong = null, similarSong = null }) {
   const { t } = useTranslation();
   const navigate = useNavigate();
   // Lives in a global store, not local state — see useDownloadsStore.js for
@@ -103,9 +108,13 @@ function DownloadBtn({ videoId, title }) {
   // and is still running when this card is re-opened.
   const job = useDownloadsStore((s) => s.jobs.find((j) => j.videoId === videoId));
   const { startJob, cancelJob, dismissJob } = useDownloadsStore();
-  const status = job?.status ?? null;
+  // A job for this video (running, or finished this session) takes precedence;
+  // without one, a video the library already has is simply "done".
+  const status = job?.status ?? (existingSong ? 'done' : null);
   const progress = job?.progress ?? 0;
-  const songId = job?.songId ?? null;
+  const songId = job?.songId ?? existingSong?.id ?? null;
+  const alreadyHad = job ? !!job.existing : !!existingSong;
+  const [confirmAgain, setConfirmAgain] = useState(false);
   const errorMsg = job?.error ?? null;
   const addToPlaylist = useUserDataStore((s) => s.addToPlaylist);
   const [showPicker, setShowPicker] = useState(false);       // after the download: add this song to a playlist
@@ -121,11 +130,10 @@ function DownloadBtn({ videoId, title }) {
     setPlaying(true);
     try {
       const r = await fetch(`/api/music/${songId}`);
-      // Explicit 'single' context: playing straight after downloading is a
-      // free library play, so it seeds radio (and uses the library group's
-      // remembered Shuffle/Radio) rather than inheriting whatever context
-      // happened to be active before.
-      if (r.ok) usePlayerStore.getState().playSong(await r.json(), null, 0, 'single', 'Your Library');
+      // A free library play ('single' context), so it seeds radio and uses the
+      // library group's remembered Shuffle/Radio — and, if you were watching
+      // this video's preview, continues from where the video was.
+      if (r.ok) await playFromYouTube(await r.json(), videoId);
     } finally {
       setPlaying(false);
     }
@@ -153,12 +161,14 @@ function DownloadBtn({ videoId, title }) {
       const r = await fetch('/api/youtube/download', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ videoId, title }),
+        body: JSON.stringify({ videoId, title, ...(extra.replace ? { replace: true } : {}) }),
       });
       if (!r.ok) return setStartFailed(true);
       const d = await r.json();
       if (!d.jobId) return setStartFailed(true);
-      startJob(d.jobId, videoId, title, then, extra);
+      // d.existing: the library already had this video — the job comes back
+      // already done (nothing was downloaded); `then` is still carried out.
+      startJob(d.jobId, videoId, title, then, d.existing ? { ...extra, existing: true } : extra);
     } catch { setStartFailed(true); }
   }
 
@@ -169,7 +179,7 @@ function DownloadBtn({ videoId, title }) {
     return (
       <div className="flex items-center gap-2 flex-wrap">
         <span className="flex items-center gap-1.5 text-green-400 text-sm">
-          <CheckCircle size={15} />{t('youtube.savedToLibrary')}
+          <CheckCircle size={15} />{alreadyHad ? t('youtube.inLibrary') : t('youtube.savedToLibrary')}
         </span>
         {songId && (
           <>
@@ -210,6 +220,32 @@ function DownloadBtn({ videoId, title }) {
                 onClose={() => setShowPicker(false)}
               />
             )}
+            {/* Deliberately small and asked twice: for a file that won't play or
+                sounds broken, not an everyday action. Replaces the file and keeps
+                the song (playlists, likes, history, lyrics) — see routes/youtube.js. */}
+            {!confirmAgain ? (
+              <button
+                onClick={() => setConfirmAgain(true)}
+                className="basis-full text-left text-xs text-zinc-500 hover:text-zinc-300 underline underline-offset-2 transition-colors"
+              >
+                {t('youtube.downloadAgain')}
+              </button>
+            ) : (
+              <div className="basis-full mt-1 p-3 rounded-lg bg-zinc-800 border border-zinc-700 text-xs text-zinc-300 space-y-2">
+                <p>{t('youtube.downloadAgainConfirm')}</p>
+                <div className="flex gap-2 justify-end">
+                  <button onClick={() => setConfirmAgain(false)} className="px-3 py-1 text-zinc-400 hover:text-white transition-colors">
+                    {t('common.cancel')}
+                  </button>
+                  <button
+                    onClick={() => { setConfirmAgain(false); start(null, { replace: true }); }}
+                    className="px-3 py-1 rounded-full bg-zinc-600 hover:bg-zinc-500 text-white font-medium transition-colors"
+                  >
+                    {t('youtube.replaceFile')}
+                  </button>
+                </div>
+              </div>
+            )}
           </>
         )}
       </div>
@@ -249,6 +285,7 @@ function DownloadBtn({ videoId, title }) {
           />
         </div>
         <span>{stillProcessing ? t('youtube.processing') : `${Math.round(progress)}%`}</span>
+        {job?.replace && <span className="text-zinc-500 text-xs">· {t('youtube.redownloading')}</span>}
         {job?.then && (
           <span className="text-zinc-500 text-xs">
             · {job.then === 'play' ? t('youtube.willPlay')
@@ -271,6 +308,15 @@ function DownloadBtn({ videoId, title }) {
     <>
     {startFailed && (
       <p className="text-red-400 text-xs mb-1 flex items-center gap-1"><AlertCircle size={12} />{t('youtube.failed')}</p>
+    )}
+    {similarSong && (
+      <p className="text-amber-300/90 text-xs mb-2 flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+        <Library size={12} className="shrink-0" />
+        <span>{t('youtube.maybeHave', { title: similarSong.title, artist: similarSong.artist })}</span>
+        <button onClick={() => navigate(`/library?highlight=${similarSong.id}`)} className="underline underline-offset-2 hover:text-amber-200">
+          {t('youtube.showInLibrary')}
+        </button>
+      </p>
     )}
     {/* Pick what should happen when it's ready, up front — no waiting around
         for the Play button to appear. Same download either way. */}
@@ -320,9 +366,17 @@ function DownloadBtn({ videoId, title }) {
 }
 
 function VideoCard({ video, onSelect }) {
+  const { t } = useTranslation();
+  // Already in the library: from the search itself, or downloaded since.
+  const downloadedNow = useDownloadsStore((s) => s.jobs.some((j) => j.videoId === video.id && j.status === 'done'));
   return (
     <div className="cursor-pointer group" onClick={() => onSelect(video)}>
       <div className="relative aspect-video bg-zinc-800 rounded-xl overflow-hidden mb-3">
+        {(video.inLibrary || downloadedNow) && (
+          <span className="absolute top-2 left-2 z-[1] flex items-center gap-1 bg-green-600/90 text-white text-[11px] font-semibold px-2 py-0.5 rounded-full">
+            <CheckCircle size={11} />{t('youtube.inLibraryBadge')}
+          </span>
+        )}
         <img
           src={video.thumbnail}
           alt={video.title}
@@ -374,7 +428,43 @@ function Modal({ video, onClose }) {
       );
     }
   }, [notice]);
+  // Where the preview is, so a song started from this video can continue from
+  // there (lib/youtubePreview.js). The embedded player reports its state by
+  // postMessage once told someone is listening — the same handshake YouTube's
+  // own iframe API library uses — repeated until it answers, since the player
+  // may not be ready yet when this runs. If it never answers, nothing changes:
+  // songs just start from the beginning, as before.
+  useEffect(() => {
+    if (!video?.id) return undefined;
+    const tracker = createPreviewTracker();
+    const post = (msg) => iframeRef.current?.contentWindow?.postMessage(JSON.stringify(msg), '*');
+    let heard = false;
+    let tries = 0;
+    const onMessage = (e) => {
+      if (!iframeRef.current || e.source !== iframeRef.current.contentWindow) return; // only our preview
+      let data = e.data;
+      if (typeof data === 'string') { try { data = JSON.parse(data); } catch { return; } }
+      heard = true;
+      tracker.onMessage(data);
+    };
+    window.addEventListener('message', onMessage);
+    const hello = () => post({ event: 'listening', id: 1, channel: 'widget' });
+    hello();
+    const timer = setInterval(() => {
+      if (heard || ++tries > 30) { clearInterval(timer); return; }
+      hello();
+    }, 500);
+    const unregister = registerPreview(video.id, {
+      position: () => tracker.position(),
+      pause: () => post({ event: 'command', func: 'pauseVideo', args: [] }),
+    });
+    return () => { window.removeEventListener('message', onMessage); clearInterval(timer); unregister(); };
+  }, [video?.id]);
+
   if (!video) return null;
+  // The iframe API asks for the page's origin when enablejsapi=1. Only for
+  // http(s) pages — an app shell with a custom scheme gets the plain embed, as before.
+  const embedOrigin = /^https?:/.test(window.location.origin) ? `&origin=${encodeURIComponent(window.location.origin)}` : '';
   return (
     // Full-screen on mobile, centred card on desktop
     <div className="fixed inset-0 z-50 flex flex-col md:items-center md:justify-center md:p-4 md:bg-black/80" onClick={onClose}>
@@ -393,7 +483,7 @@ function Modal({ video, onClose }) {
         <div className="aspect-video bg-black w-full shrink-0">
           <iframe
             ref={iframeRef}
-            src={`https://www.youtube.com/embed/${video.id}?autoplay=1&enablejsapi=1`}
+            src={`https://www.youtube.com/embed/${video.id}?autoplay=1&enablejsapi=1${embedOrigin}`}
             title={video.title}
             className="w-full h-full"
             allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; fullscreen"
@@ -418,7 +508,7 @@ function Modal({ video, onClose }) {
             {video.viewCount && <p className="text-zinc-600 text-xs">{fmtViews(video.viewCount)}</p>}
           </div>
           <div className="flex flex-wrap items-center gap-3 pt-3 border-t border-zinc-800">
-            <DownloadBtn videoId={video.id} title={video.title} />
+            <DownloadBtn videoId={video.id} title={video.title} existingSong={video.inLibrary || null} similarSong={video.similar || null} />
             <button
               onClick={() => openExternal(`https://www.youtube.com/watch?v=${video.id}`)}
               className="text-zinc-500 hover:text-white text-sm transition-colors"
