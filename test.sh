@@ -585,11 +585,15 @@ cat > "$SPOTIFY_JSON" <<'JSON'
                                {"track":{"trackName":"Song C","artistName":"Artist","albumName":"Album","trackUri":"spotify:track:c"}}]}
 ]}
 JSON
-SP_RESP=$(api -b "$COOKIE" -X POST -F "files=@${SPOTIFY_JSON};filename=Playlist1.json;type=application/json" "${BASE}/api/import/spotify")
-rm -f "$SPOTIFY_JSON"
-SP_OK=$(echo "$SP_RESP" | python3 -c "import sys,json; d=json.load(sys.stdin); p=[(x['name'],x['tracks']) for x in d.get('playlists',[])]; print('yes' if d.get('previewId') and p==[('test.sh one',1),('test.sh two',2)] else 'no')" 2>/dev/null || echo "no")
+# …plus the export's YourLibrary.json, which by its name is the Liked Songs
+# (its saved podcast is not music and is left out).
+LIBRARY_JSON=$(mktemp)
+echo '{"tracks":[{"artist":"Artist","album":"Album","track":"Song L","uri":"spotify:track:l"}],"shows":[{"name":"A show"}],"episodes":[]}' > "$LIBRARY_JSON"
+SP_RESP=$(api -b "$COOKIE" -X POST -F "files=@${SPOTIFY_JSON};filename=Playlist1.json;type=application/json" -F "files=@${LIBRARY_JSON};filename=YourLibrary.json;type=application/json" "${BASE}/api/import/spotify")
+rm -f "$SPOTIFY_JSON" "$LIBRARY_JSON"
+SP_OK=$(echo "$SP_RESP" | python3 -c "import sys,json; d=json.load(sys.stdin); p=[(x['name'],x['tracks'],bool(x.get('isLiked'))) for x in d.get('playlists',[])]; print('yes' if d.get('previewId') and p==[('test.sh one',1,False),('test.sh two',2,False),('Liked Songs',1,True)] else 'no')" 2>/dev/null || echo "no")
 if [ "$SP_OK" = "yes" ]; then
-  pass "POST /api/import/spotify (Spotify Playlist1.json) → both playlists offered to choose from, podcast skipped, nothing downloaded"
+  pass "POST /api/import/spotify (Spotify Playlist1.json + YourLibrary.json) → playlists and Liked Songs offered to choose from, podcasts skipped, nothing downloaded"
 elif echo "$SP_RESP" | grep -q "already running"; then
   warn "POST /api/import/spotify → skipped, an import is running right now"
 else

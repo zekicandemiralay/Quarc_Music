@@ -486,6 +486,7 @@ export default function Import() {
                 <li>{t('import.spotifyOfficialStep2')}</li>
                 <li>{t('import.spotifyOfficialStep3')}</li>
               </ol>
+              <p className="text-zinc-500 text-xs">{t('import.spotifyLikedNote')}</p>
               {/* Exportify: instant */}
               <p className="text-zinc-400 text-sm font-medium pt-2">{t('import.spotifyExportifyTitle')}</p>
               <ol className="text-zinc-400 text-sm space-y-1 list-decimal list-inside">

@@ -108,7 +108,8 @@ function csvToPlaylist(filename, buffer) {
     })
     .filter(t => t.name);
   const playlistName = playlistNameFromFilename(filename);
-  return { playlistName, isLiked: isLikedSongsName(playlistName), tracks };
+  const isLiked = isLikedSongsName(playlistName);
+  return { playlistName, isLiked, newestFirst: isLiked, tracks }; // Exportify lists Liked Songs newest-first
 }
 
 // Spotify's own data export (Spotify account → Privacy → "Download your data"
@@ -157,6 +158,37 @@ function spotifyAccountJsonToPlaylists(buffer) {
   });
 }
 
+// The same export puts Liked Songs in a separate file, YourLibrary.json:
+//   { "tracks": [ { "artist", "album", "track", "uri" } ],
+//     "shows", "episodes", "bannedTracks", "artists", "bannedArtists", "other" }
+// Recognised by that file name (case aside): a file named YourLibrary.json IS
+// the Liked Songs, whether uploaded on its own or inside the export ZIP. Only
+// `tracks` is music — saved podcast shows and episodes are left out.
+//
+// Order: assumed newest-liked first, the way Spotify lists Liked Songs (and
+// Exportify's Liked Songs file is) — newestFirst makes the route flip it, since
+// the liked store keeps the oldest at index 0.
+const SPOTIFY_LIBRARY_FILE = 'yourlibrary.json';
+
+function spotifyLibraryJsonToLiked(buffer) {
+  let text = buffer.toString('utf8');
+  if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1);
+  let data;
+  try { data = JSON.parse(text); } catch { return null; }
+  if (!data || !Array.isArray(data.tracks)) return null;
+  const tracks = [];
+  const seen = new Set();
+  for (const t of data.tracks) {
+    const name = (t?.track || '').trim();
+    if (!name) continue;
+    const key = t.uri || `${t.artist}\u0000${name}`.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    tracks.push({ name, artist: firstArtist(t.artist), album: (t.album || '').trim(), durationSecs: null });
+  }
+  return { playlistName: 'Liked Songs', isLiked: true, newestFirst: true, tracks };
+}
+
 // Spotify lets two playlists share a name. The import finds a user's playlists
 // by name, so they'd be merged into one, and the "choose playlists" list
 // couldn't tell them apart — give the later ones " (2)", " (3)", ….
@@ -172,12 +204,16 @@ function uniquePlaylistNames(playlists) {
 }
 
 // Accepts: Exportify CSVs (one, several, or a ZIP of them) and Spotify's own
-// account-data export (Playlist1.json, Playlist2.json, …, or the whole ZIP).
+// account-data export (Playlist1.json, Playlist2.json, … and YourLibrary.json
+// for Liked Songs, or the whole ZIP).
 function parseUploadedFiles(files) {
   const playlists = [];
   const addFile = (name, getData) => {
     const lower = name.toLowerCase();
-    if (lower.endsWith('.csv')) playlists.push(csvToPlaylist(name, getData()));
+    if (path.basename(lower) === SPOTIFY_LIBRARY_FILE) {
+      const liked = spotifyLibraryJsonToLiked(getData());
+      if (liked) playlists.push(liked);
+    } else if (lower.endsWith('.csv')) playlists.push(csvToPlaylist(name, getData()));
     else if (lower.endsWith('.json')) playlists.push(...spotifyAccountJsonToPlaylists(getData()));
   };
   for (const file of files) {
@@ -562,10 +598,12 @@ router.post('/spotify', upload.array('files', 50), async (req, res) => {
     return res.status(400).json({ error: `Failed to parse files: ${err.message}` });
   }
 
-  // Exportify exports Liked Songs newest-first; our liked store is oldest-first
-  // (the UI reverses for display). Flip tracks so the oldest ends up at index 0.
+  // Liked Songs lists that come newest-first (Exportify's CSV, Spotify's
+  // YourLibrary.json) are flipped: our liked store is oldest-first (the UI
+  // reverses for display), so the oldest ends up at index 0. A playlist that
+  // merely happens to be NAMED "Liked Songs" keeps its playlist order.
   for (const pl of playlists) {
-    if (pl.isLiked) pl.tracks.reverse();
+    if (pl.isLiked && pl.newestFirst) pl.tracks.reverse();
   }
 
   if (!playlists.length) {
