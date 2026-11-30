@@ -249,6 +249,7 @@ function persistImportState(userId, job, playlists, pli, ti) {
       total: job.total,
       errors: job.errors,
       retrying: job.retrying || false,
+      autoRetryRound: job.autoRetryRound || 0,
       lastSongId: job.lastSongId ?? null,
       playlistNames: job.playlists,
       currentPlaylist: job.currentPlaylist,
@@ -651,6 +652,61 @@ function insertSong(list, songId, place) {
   return true;
 }
 
+// ── Failed songs get another go by themselves ──────────────────────────────
+// Before, a song that failed (a search that came back empty during a hiccup, a
+// stalled download) was simply passed over, and trying it again was left to the
+// person to do by hand once the whole import was over. Now, when an import (or
+// one of these tries) finishes with failures, it waits a little and tries those
+// again itself — 5 minutes after the import, then once more 30 minutes after
+// that — and each one that comes back goes into its place in the playlist (the
+// same machinery as "Try failed ones again"). Skipped: failures another try
+// can't fix (a private or removed video). Whatever still fails after that
+// stays listed for the button, as before. Pause and Cancel work while waiting.
+// IMPORT_AUTO_RETRY_MINUTES overrides the waits ("5,30"; "" turns it off).
+function autoRetryWaitsMs() {
+  const raw = process.env.IMPORT_AUTO_RETRY_MINUTES ?? '5,30';
+  return raw.split(',').map((m) => m.trim()).filter(Boolean).map(Number).filter((m) => Number.isFinite(m) && m >= 0).map((m) => m * 60000);
+}
+const PERMANENT_FAILURE = /private video|video unavailable|this video is not available|been removed|terminated|no longer available|copyright/i;
+const worthAnotherTry = (e) => !!e.retry?.track && !PERMANENT_FAILURE.test(e.error || '');
+
+// true = it ran another try (which finished the job); false = nothing to try,
+// tries used up, or cancelled while waiting — the caller finishes the job.
+async function tryFailedAgainLater(userId, job) {
+  const waits = autoRetryWaitsMs();
+  const round = job.autoRetryRound || 0;
+  if (round >= waits.length) return false;
+  const lists = retryLists(job.errors || [], worthAnotherTry);
+  const count = lists.reduce((n, p) => n + p.tracks.length, 0);
+  if (!count) return false;
+
+  job.autoRetryRound = round + 1;
+  job.retrying = true;
+  job.status = 'running';
+  job.done = 0;
+  job.total = count;
+  job.playlists = lists.map((p) => p.playlistName);
+  job.currentTrack = null;
+  job.currentPlaylist = null;
+  job.autoRetryAt = new Date(Date.now() + waits[round]).toISOString();
+  // Saved as running: a restart in the meantime goes straight to the try.
+  persistImportState(userId, job, lists, 0, 0);
+  console.log(`[import] ${count} failed song(s) will be tried again automatically at ${job.autoRetryAt}`);
+
+  const until = Date.now() + waits[round];
+  while (Date.now() < until || job.control === 'paused') {
+    if (job.control === 'cancel_requested') break;
+    const paused = job.control === 'paused';
+    job.status = paused ? 'paused' : 'running';
+    await new Promise((r) => setTimeout(r, paused ? 300 : Math.min(1000, Math.max(10, until - Date.now()))));
+  }
+  job.autoRetryAt = null;
+  if (job.control === 'cancel_requested') return false;
+  job.status = 'running';
+  await runImport(userId, lists, 0, 0);
+  return true;
+}
+
 async function runImport(userId, playlists, startPli = 0, startTi = 0) {
   const job = importJobs.get(userId);
   const db = getDb();
@@ -812,6 +868,9 @@ async function runImport(userId, playlists, startPli = 0, startTi = 0) {
   if (job.control === 'cancel_requested') controller.abort(); // anything still running (or waiting out a block) from the window
   ctx.gate.stop();
   jobAbortControllers.delete(userId);
+  // Failed songs get another go by themselves (see tryFailedAgainLater) — that
+  // run finishes the job, so nothing more to do here.
+  if (job.control !== 'cancel_requested' && (await tryFailedAgainLater(userId, job))) return;
   job.status = job.control === 'cancel_requested' ? 'cancelled' : 'done';
   job.currentTrack = null;
   job.currentPlaylist = null;
@@ -1109,6 +1168,7 @@ function restoreImport(userId, state) {
     playlists: state.playlistNames || [],
     errors: state.errors || [],
     retrying: !!state.retrying,
+    autoRetryRound: state.autoRetryRound || 0,
     lastSongId: state.lastSongId ?? null,
   };
   importJobs.set(userId, restoredJob);
@@ -1180,19 +1240,12 @@ function finishedImportErrors(userId) {
   }
 }
 
-// Tries the failed tracks of the last import again, as a new run of the same
-// job. A track that downloads this time goes back to its place in the playlist
-// (see insertSong); one that fails again stays listed, ready for another try.
-router.post('/retry', (req, res) => {
-  const errors = finishedImportErrors(req.user.id);
-  if (errors === null) return res.status(409).json({ error: 'An import is already running' });
-
-  const retryable = errors.filter(e => e.retry?.track);
-  if (!retryable.length) return res.status(400).json({ error: 'Nothing to try again' });
-
-  // One list per playlist, in the order they failed (= export order).
+// The failed tracks as lists to run again — one per playlist, in the order they
+// failed (= export order). keep picks which failures.
+function retryLists(errors, keep = (e) => e.retry?.track) {
   const lists = new Map();
-  for (const e of retryable) {
+  for (const e of errors) {
+    if (!keep(e)) continue;
     const r = e.retry;
     const key = `${r.isLiked ? 'liked' : 'playlist'}:${r.playlist}`;
     if (!lists.has(key)) lists.set(key, { playlistName: r.playlist, playlistId: r.playlistId || null, isLiked: !!r.isLiked, tracks: [] });
@@ -1200,9 +1253,22 @@ router.post('/retry', (req, res) => {
   }
   const playlists = [...lists.values()];
   for (const p of playlists) p.tracks.sort((a, b) => a._retry.index - b._retry.index);
+  return playlists;
+}
+
+// Tries the failed tracks of the last import again, as a new run of the same
+// job. A track that downloads this time goes back to its place in the playlist
+// (see insertSong); one that fails again stays listed, ready for another try.
+router.post('/retry', (req, res) => {
+  const errors = finishedImportErrors(req.user.id);
+  if (errors === null) return res.status(409).json({ error: 'An import is already running' });
+
+  const playlists = retryLists(errors);
+  const count = playlists.reduce((n, p) => n + p.tracks.length, 0);
+  if (!count) return res.status(400).json({ error: 'Nothing to try again' });
 
   const started = startImportJob(req.user.id, playlists, { errors, retrying: true });
-  res.json({ ...started, retrying: true, tracks: retryable.length });
+  res.json({ ...started, retrying: true, tracks: count });
 });
 
 // What the page gets: each failure as just its label and reason (the retry

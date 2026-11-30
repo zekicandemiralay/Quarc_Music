@@ -434,6 +434,20 @@ fi
 
 info "YTDLP_RATE_LIMIT: ${YTDLP_RATE_LIMIT:-unlimited (not set)}"
 
+# The fallback the backend uses when YouTube refuses the normal way: the mweb
+# client with a PO token from bgutil (yt-dlp's PO-Token guide). Details only,
+# nothing downloaded.
+info "Testing the fallback (mweb client + PO token), details only..."
+POT_OUT=$(dexec backend sh -c 'timeout 75 yt-dlp --simulate -f "ba/b" --no-playlist --no-warnings --proxy http://gluetun:8888 --js-runtimes node --extractor-args "youtubepot-bgutilhttp:base_url=http://bgutil-provider:4416" --extractor-args "youtube:player_client=mweb" "https://www.youtube.com/watch?v=zMaNfqfsMtE" 2>&1; echo "__EXIT:$?"')
+POT_RC=$(echo "$POT_OUT" | grep -oP '__EXIT:\K[0-9]+' | tail -1)
+if [ "$POT_RC" = "0" ]; then
+  ok "Fallback (mweb + PO token) works"
+elif echo "$POT_OUT" | grep -qiE "not a bot|try again later"; then
+  fail "Fallback (mweb + PO token) is refused too — YouTube is blocking this VPN exit"
+else
+  warn "Fallback (mweb + PO token) test inconclusive: $(echo "$POT_OUT" | grep -E '^ERROR' | tail -1 | cut -c1-160)"
+fi
+
 # Verify YTDLP_PROXY is set inside the backend container
 # (if missing, all yt-dlp calls bypass the VPN and hit YouTube directly)
 BACKEND_PROXY=$(dexec backend sh -c 'echo "$YTDLP_PROXY"' 2>/dev/null | tr -d '\r\n')

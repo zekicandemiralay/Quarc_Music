@@ -633,6 +633,14 @@ export default function Import() {
             </p>
           )}
 
+          {/* Failed songs are tried again by themselves after a short wait */}
+          {(job.status === 'running' || job.status === 'paused') && job.autoRetryAt && (
+            <p className="flex items-start gap-2 text-zinc-300 text-sm">
+              <RotateCcw size={15} className="shrink-0 mt-0.5" />
+              <span>{t('import.autoRetryAt', { time: new Date(job.autoRetryAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) })}</span>
+            </p>
+          )}
+
           {/* YouTube refusing the server: the import waits it out by itself */}
           {job.status === 'running' && job.blockedSince && (
             <p className="flex items-start gap-2 text-amber-400 text-sm">

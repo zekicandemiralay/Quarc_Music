@@ -170,12 +170,14 @@ const HARD_TIMEOUT_MS = 5 * 60 * 1000;
 // to wait for it to finish, time out, or for the whole server to restart,
 // and even a timeout only abandoned the js-side Promise while the real
 // yt-dlp process kept running untracked, writing to disk indefinitely.
-function downloadAudio(videoId, outputDir, onProgress, signal) {
+// One attempt, one way of asking (wayArgs — see downloadAudio below).
+function downloadOnce(videoId, outputDir, onProgress, signal, wayArgs = []) {
   return new Promise((resolve, reject) => {
     const tmpDir = path.join(outputDir, '.importing', uuidv4());
     fs.mkdirSync(tmpDir, { recursive: true });
 
     const proc = spawn('yt-dlp', [
+      ...wayArgs,
       `https://www.youtube.com/watch?v=${videoId}`,
       '-x',
       '--audio-format', 'mp3',
@@ -310,6 +312,38 @@ function downloadAudio(videoId, outputDir, onProgress, signal) {
 
     proc.on('error', (err) => finish(() => { cleanupTemp(); reject(err); }));
   });
+}
+
+// ── When YouTube refuses: ask again as the mobile-web client ────────────────
+// yt-dlp's default YouTube clients "do not currently require a PO Token", so
+// the bgutil PO-token sidecar is barely used by them. yt-dlp's PO-Token guide:
+// "if you are having issues with the default clients, it is suggested to use
+// the mweb client with a PO Token". So a download refused with the bot check
+// or the rate limit (isYoutubeBlock) is asked for once more that way. Whichever
+// way last worked goes first for the next 15 minutes, so a block doesn't cost
+// an extra refused request on every single download.
+const WAYS = { default: [], mweb: ['--extractor-args', 'youtube:player_client=mweb'] };
+const PREFER_MS = 15 * 60 * 1000;
+let preferred = null; // { way, until }
+const prefer = (way) => { preferred = { way, until: Date.now() + PREFER_MS }; };
+const waysToTry = () => (preferred && preferred.until > Date.now() && preferred.way === 'mweb' ? ['mweb', 'default'] : ['default', 'mweb']);
+
+function downloadAudio(videoId, outputDir, onProgress, signal) {
+  return (async () => {
+    let lastErr;
+    for (const way of waysToTry()) {
+      try {
+        const file = await downloadOnce(videoId, outputDir, onProgress, signal, WAYS[way]);
+        prefer(way);
+        return file;
+      } catch (err) {
+        lastErr = err;
+        if (err.cancelled || !isYoutubeBlock(err)) throw err;
+        console.log(`[yt] ${videoId}: YouTube refused the "${way}" way — trying the next one`);
+      }
+    }
+    throw lastErr;
+  })();
 }
 
 function downloadBySearch(query, outputDir, onProgress) {
@@ -669,7 +703,9 @@ async function downloadAudioWithRetry(videoId, outputDir, onProgress, maxAttempt
       // A cancellation is a deliberate stop, not a transient hiccup worth
       // retrying — retrying it would mean immediately starting right back
       // up on the very download the user just asked to stop.
-      if (err.cancelled) throw err;
+      // And a block has already been asked for both ways (downloadAudio);
+      // asking again 4 and 8 seconds later only spends more of the limit.
+      if (err.cancelled || isYoutubeBlock(err)) throw err;
       if (attempt < maxAttempts - 1) {
         await new Promise(r => setTimeout(r, 4000 * (attempt + 1))); // 4s, 8s backoff
       }
@@ -681,8 +717,11 @@ async function downloadAudioWithRetry(videoId, outputDir, onProgress, maxAttempt
 // YouTube refusing this server's (VPN exit's) address, as opposed to one video
 // being unavailable: the bot check, or rate limiting. Deliberately NOT every
 // "Sign in to confirm …": "Sign in to confirm your age" is about the video
-// (age-restricted), and waiting would never fix it.
-const YOUTUBE_BLOCK = /not a bot|HTTP Error 429|Too Many Requests/i;
+// (age-restricted), and waiting would never fix it. "This content isn't
+// available, try again later" is YouTube's rate limit (yt-dlp wiki: "caused
+// by your YouTube guest session or account exceeding the YouTube video request
+// rate limit") — not to be confused with a plain "Video unavailable".
+const YOUTUBE_BLOCK = /not a bot|HTTP Error 429|Too Many Requests|isn.t available, try again later/i;
 const isYoutubeBlock = (err) => YOUTUBE_BLOCK.test(err?.message || '');
 
 // Can this server get videos from YouTube right now? Asks for an ordinary
@@ -692,8 +731,20 @@ const isYoutubeBlock = (err) => YOUTUBE_BLOCK.test(err?.message || '');
 // served from caches that skip the bot check). Resolves 'ok', 'blocked' (the
 // bot check / rate limit), or 'error' (anything else — e.g. the VPN is
 // reconnecting). Never rejects.
+// Tries both ways like a download does: 'ok' as soon as one works (and that
+// way goes first for the next downloads).
 const CANARY_VIDEO = 'zMaNfqfsMtE';
-function checkYoutubeAccess(timeoutMs = 60000) {
+async function checkYoutubeAccess(timeoutMs = 60000) {
+  let sawBlock = false;
+  for (const way of waysToTry()) {
+    const result = await canaryOnce(WAYS[way], timeoutMs);
+    if (result === 'ok') { prefer(way); return 'ok'; }
+    if (result === 'blocked') sawBlock = true;
+  }
+  return sawBlock ? 'blocked' : 'error';
+}
+
+function canaryOnce(wayArgs, timeoutMs) {
   return new Promise((resolve) => {
     let out = '';
     let settled = false;
@@ -703,6 +754,7 @@ function checkYoutubeAccess(timeoutMs = 60000) {
       proc = spawn('yt-dlp', [
         `https://www.youtube.com/watch?v=${CANARY_VIDEO}`,
         '--simulate', '-f', 'ba/b', '--no-playlist', '--no-warnings',
+        ...wayArgs,
         ...PROXY_ARGS, ...JS_ARGS, ...POT_ARGS, ...SOCKET_TIMEOUT_ARGS,
       ]);
     } catch {
@@ -716,4 +768,8 @@ function checkYoutubeAccess(timeoutMs = 60000) {
   });
 }
 
-module.exports = { searchYoutube, downloadAudio, downloadBySearch, searchAndDownload, findCandidates, withTimeout, downloadAudioWithRetry, isYoutubeBlock, checkYoutubeAccess };
+module.exports = {
+  searchYoutube, downloadAudio, downloadBySearch, searchAndDownload, findCandidates, withTimeout, downloadAudioWithRetry,
+  isYoutubeBlock, checkYoutubeAccess,
+  _resetWays: () => { preferred = null; }, // tests only
+};
