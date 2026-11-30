@@ -129,4 +129,7 @@ process.on('unhandledRejection', (reason) => {
 app.listen(PORT, '0.0.0.0', () => {
   console.log(`Backend running on port ${PORT}`);
   console.log(`Music directory: ${process.env.MUSIC_DIR || '/music'}`);
+  // An import cut off by this restart (a deploy, say) carries on by itself.
+  // A few seconds' grace so the server is fully up first.
+  setTimeout(() => importRoutes.resumeInterruptedImports(), 3000);
 });

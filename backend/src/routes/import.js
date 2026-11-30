@@ -19,13 +19,11 @@ const MUSIC_DIR = () => process.env.MUSIC_DIR || '/music';
 // In-memory job status per user
 const importJobs = new Map();
 
-// The AbortController for whichever download is currently in flight for a
-// user's import, keyed the same way as importJobs. Separate from the job
-// object itself rather than a field on it — job is serialized wholesale as
-// the /status response, and an AbortController has nothing worth sending a
-// client anyway. Each track gets its own fresh controller that overwrites
-// the previous one, so /cancel always reaches whatever is actually running
-// at the moment it's clicked.
+// The AbortController of a user's running import, keyed the same way as
+// importJobs. Separate from the job object itself rather than a field on it —
+// job is serialized wholesale as the /status response, and an AbortController
+// has nothing worth sending a client anyway. One per run, shared by every
+// download the run has in flight, so /cancel stops all of them at once.
 const jobAbortControllers = new Map();
 
 // Parsed-but-not-yet-started YouTube imports, keyed by a one-time id. A
@@ -244,7 +242,9 @@ function persistImportState(userId, job, playlists, pli, ti) {
   try {
     const db = getDb();
     const state = {
-      status: job.status,
+      // A pause asked for but not reached yet still counts as paused: a
+      // restart must not carry on an import the user paused.
+      status: job.control === 'paused' ? 'paused' : job.status,
       done: job.done,
       total: job.total,
       errors: job.errors,
@@ -266,20 +266,71 @@ function cancelledError() {
   return err;
 }
 
+// ── Getting a track's song (several tracks at a time) ──────────────────────
+// How many tracks an import works on at once. Each is its own search, download
+// and loudness/lyrics step, so while one waits on YouTube another downloads and
+// a third is being processed. The songs still go into the playlist strictly in
+// export order (see runImport). IMPORT_CONCURRENCY=1 is one at a time, as before.
+function importConcurrency() {
+  const v = Number(process.env.IMPORT_CONCURRENCY);
+  return Number.isInteger(v) && v >= 1 ? Math.min(v, 6) : 3;
+}
+
+// A freshly downloaded file -> its library song: loudness, tags, lyrics.
+// Lyrics are fetched in parallel with the loudness step (see services/lyrics.js),
+// so every imported song has them too; bounded and non-fatal, and the service
+// paces its requests so a big import can't trip lrclib's rate limit. Loudness
+// is applied before scanFile so duration/cover are read from the final,
+// gain-adjusted file (see services/loudness.js).
+async function processDownload(db, filepath, videoId) {
+  if (!filepath) throw new Error('Download returned no file path');
+  const lyricsLookup = startLyricsLookup(filepath);
+  let loudness = null;
+  try {
+    loudness = await analyzeLoudness(filepath);
+    if (loudness && loudness.gainDb > 0) await applyGain(filepath, loudness.gainDb);
+  } catch (err) {
+    console.error(`Loudness analysis failed for ${filepath}:`, err.message);
+  }
+  const song = await scanFile(filepath);
+  setSongVideoId(song?.id, videoId); // the video it came from — Spotify tracks too, now that it's known
+  if (song?.id && loudness) {
+    db.prepare('UPDATE songs SET loudness_lufs = ?, loudness_gain_db = 0 WHERE id = ?').run(loudness.lufs, song.id);
+  }
+  await attachLyrics(db, song?.id, lyricsLookup);
+  // Download succeeded but metadata scanning failed (scanFile logs the parse
+  // error to stderr, not here) — reported like any other failure, so the
+  // track doesn't vanish without a trace.
+  if (!song) throw new Error(`Downloaded file could not be scanned: ${filepath}`);
+  return song;
+}
+
+// Downloads and processes one video — once, however many tracks of the import
+// want it at the same moment (the same song in a playlist and in Liked Songs,
+// or two Spotify tracks whose searches land on the same video). Two parallel
+// downloads of one video would race each other into the same file.
+function fetchVideo(ctx, videoId, download) {
+  if (ctx.byVideo.has(videoId)) return ctx.byVideo.get(videoId);
+  const p = (async () => processDownload(ctx.db, await download(), videoId))();
+  ctx.byVideo.set(videoId, p);
+  const forget = () => ctx.byVideo.delete(videoId); // done: the library has it now (or it failed and may be tried again)
+  p.then(forget, forget);
+  return p;
+}
+
 // A Spotify track has no YouTube id, so: search, then take the best-scoring
 // video — unless that exact video is already in the library, in which case that
-// song IS this track and nothing is downloaded. Returns { song } for that, or
-// { filepath, videoId } for a fresh download. The runner-ups are only tried
+// song IS this track and nothing is downloaded. The runner-ups are only tried
 // when the top pick turns out to be a dead video (see findCandidates).
-async function searchAndFetch(db, track, signal) {
+async function searchAndFetch(ctx, track) {
   const candidates = await findCandidates(track.artist, track.name, track.album, track.durationSecs || null);
-  if (signal?.aborted) throw cancelledError();
+  if (ctx.signal.aborted) throw cancelledError();
   let lastErr;
   for (const candidate of candidates) {
-    const have = findSongForVideo(db, candidate.id);
-    if (have) return { song: have, videoId: candidate.id };
+    const have = findSongForVideo(ctx.db, candidate.id);
+    if (have) return have;
     try {
-      return { filepath: await downloadAudio(candidate.id, MUSIC_DIR(), () => {}, signal), videoId: candidate.id };
+      return await fetchVideo(ctx, candidate.id, () => downloadAudio(candidate.id, MUSIC_DIR(), () => {}, ctx.signal));
     } catch (err) {
       if (err.cancelled) throw err;
       lastErr = err;
@@ -289,20 +340,19 @@ async function searchAndFetch(db, track, signal) {
   throw lastErr;
 }
 
-// Returns { filepath, videoId } — or, for a Spotify track whose chosen video
-// turned out to be in the library already, { song }. signal (the per-track
-// AbortController that /cancel reaches) stops a download in flight on both
-// paths, and is never retried.
-async function downloadWithRetry(db, track, maxAttempts = 3, signal) {
+// The song for a track that isn't in the library yet. ctx.signal (the job's
+// AbortController, which /cancel reaches) stops every download in flight, on
+// both paths, and a cancel is never retried.
+async function downloadWithRetry(ctx, track, maxAttempts = 3) {
   if (track.videoId) {
-    return { filepath: await downloadAudioWithRetry(track.videoId, MUSIC_DIR(), () => {}, maxAttempts, signal), videoId: track.videoId };
+    return fetchVideo(ctx, track.videoId, () => downloadAudioWithRetry(track.videoId, MUSIC_DIR(), () => {}, maxAttempts, ctx.signal));
   }
 
   let lastErr;
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
-    if (signal?.aborted) throw cancelledError();
+    if (ctx.signal.aborted) throw cancelledError();
     try {
-      return await withTimeout(searchAndFetch(db, track, signal), 5 * 60 * 1000, 'Download timed out after 5 minutes');
+      return await withTimeout(searchAndFetch(ctx, track), 5 * 60 * 1000, 'Download timed out after 5 minutes');
     } catch (err) {
       if (err.cancelled) throw err;
       lastErr = err;
@@ -312,6 +362,27 @@ async function downloadWithRetry(db, track, maxAttempts = 3, signal) {
     }
   }
   throw lastErr;
+}
+
+// Finds or fetches the song for one track. Touches no playlist — placing the
+// song is runImport's job, done in export order. The same Spotify track twice in
+// flight (a playlist and Liked Songs) shares one search and download.
+function resolveTrack(ctx, track) {
+  const have = findInLibrary(ctx.db, track, ctx.lib);
+  if (have) {
+    rememberMatch(ctx.db, track, have, ctx.lib);
+    return Promise.resolve(have);
+  }
+  const key = track.videoId ? `video:${track.videoId}` : spotifySourceKey(track);
+  if (ctx.byTrack.has(key)) return ctx.byTrack.get(key);
+  const p = downloadWithRetry(ctx, track).then((song) => {
+    rememberMatch(ctx.db, track, song, ctx.lib);
+    return song;
+  });
+  ctx.byTrack.set(key, p);
+  const forget = () => ctx.byTrack.delete(key);
+  p.then(forget, forget);
+  return p;
 }
 
 // Normalize for case-insensitive comparison including Turkish and other diacritics
@@ -519,137 +590,127 @@ async function runImport(userId, playlists, startPli = 0, startTi = 0) {
 
   persistImportState(userId, job, playlists, startPli, startTi);
 
-  outer: for (let pli = startPli; pli < playlists.length; pli++) {
-    const playlist = playlists[pli];
-    job.currentPlaylist = playlist.playlistName;
-    const playlistId = playlistIds[playlist.playlistName];
-    const trackStart = pli === startPli ? startTi : 0;
-    // The song the previous track of this list became — a failure's "prev".
-    // Kept (and saved) across a resume partway through a list.
-    if (trackStart === 0) job.lastSongId = null;
-
-    for (let ti = trackStart; ti < playlist.tracks.length; ti++) {
-      const track = playlist.tracks[ti];
-
-      // Pause: wait until resumed or cancelled
-      if (job.control === 'paused') {
-        job.status = 'paused';
-        job.currentTrack = null;
-        persistImportState(userId, job, playlists, pli, ti);
-        while (job.control === 'paused') {
-          await new Promise(r => setTimeout(r, 300));
-        }
-        if (job.control === 'cancel_requested') break outer;
-        job.status = 'running';
-      }
-      if (job.control === 'cancel_requested') break outer;
-
-      const label = track.videoId
-        ? track.name
-        : (track.artist ? `${track.artist} - ${track.name}` : track.name);
-      job.currentTrack = label;
-
-      // Fresh per track — this is what /cancel actually reaches. Overwriting
-      // the previous entry is deliberate: by the time a new one is created
-      // the last one has already settled, so there's never a question of
-      // which download a cancel click is meant to stop.
-      const controller = new AbortController();
-      jobAbortControllers.set(userId, controller);
-
-      // A retried track carries the place it failed at. Its entry in job.errors
-      // is the live copy — closeGap keeps it current as its neighbours come back.
-      const failed = track._retry ? findFailure(job, track._retry) : null;
-      const place = failed?.retry || track._retry || null;
-
-      try {
-        let song = findInLibrary(db, track, lib);
-
-        if (!song) {
-          const got = await downloadWithRetry(db, track, 3, controller.signal);
-          song = got.song || null; // a Spotify track whose chosen video the library has
-          const filepath = got.filepath;
-          if (filepath) {
-            // Already a per-track background wait (the download itself), so
-            // folding this in doesn't add a new kind of delay to the import,
-            // just extends one it already has. See services/loudness.js.
-            // Applied before scanFile so duration/cover get read from the
-            // final, gain-adjusted file rather than the pre-gain one. Lyrics are
-            // fetched in parallel with that (see services/lyrics.js), so every
-            // imported song has them too. Bounded and non-fatal; the service paces
-            // its requests, so a big import can't trip lrclib's rate limit.
-            const lyricsLookup = startLyricsLookup(filepath);
-            let loudness = null;
-            try {
-              loudness = await analyzeLoudness(filepath);
-              if (loudness && loudness.gainDb > 0) await applyGain(filepath, loudness.gainDb);
-            } catch (err) {
-              console.error(`Loudness analysis failed for ${filepath}:`, err.message);
-            }
-            song = await scanFile(filepath);
-            setSongVideoId(song?.id, got.videoId); // the video it came from — Spotify tracks too, now that it's known
-            if (song?.id && loudness) {
-              db.prepare('UPDATE songs SET loudness_lufs = ?, loudness_gain_db = 0 WHERE id = ?')
-                .run(loudness.lufs, song.id);
-            }
-            await attachLyrics(db, song?.id, lyricsLookup);
-            // Download succeeded but metadata scanning failed (scanFile logs the
-            // parse error to stderr, not here) — reported like any other failure
-            // below, so the track doesn't vanish without a trace.
-            if (!song) throw new Error(`Downloaded file could not be scanned: ${filepath}`);
-          } else if (!song) {
-            throw new Error('Download returned no file path');
-          }
-        }
-
-        rememberMatch(db, track, song, lib);
-
-        if (playlist.isLiked) {
-          const likedRow = db.prepare('SELECT data_json FROM user_data WHERE user_id = ? AND data_key = ?').get(userId, 'liked_songs');
-          const liked = likedRow ? JSON.parse(likedRow.data_json) : [];
-          if (insertSong(liked, song.id, place)) {
-            db.prepare(UPSERT_SQL).run(userId, 'liked_songs', JSON.stringify(liked));
-          }
-        } else {
-          const row = db.prepare('SELECT data_json FROM user_data WHERE user_id = ? AND data_key = ?').get(userId, 'playlists');
-          const userPlaylists = row ? JSON.parse(row.data_json) : [];
-          const pl = userPlaylists.find(p => p.id === playlistId);
-          if (pl && insertSong(pl.songs, song.id, place)) {
-            db.prepare(UPSERT_SQL).run(userId, 'playlists', JSON.stringify(userPlaylists));
-          }
-        }
-
-        if (failed) {
-          job.errors.splice(job.errors.indexOf(failed), 1);
-          closeGap(job, place, song.id);
-        } else if (!track._retry) {
-          fillNext(job, playlist, song.id);
-          job.lastSongId = song.id;
-        }
-      } catch (err) {
-        if (err.cancelled) {
-          // Deliberately stopped, not failed — doesn't count toward done,
-          // doesn't show up in the failed-tracks list. job.control was set
-          // to 'cancel_requested' by /cancel before it aborted this, so the
-          // status line below already resolves to 'cancelled'.
-          break outer;
-        }
-        console.log(`[import] FAILED "${label}": ${err.message}`);
-        const { _retry, ...plain } = track;
-        recordFailure(job, label, err.message, place || {
-          track: plain,
-          playlist: playlist.playlistName,
-          playlistId: playlistId || null,
-          isLiked: !!playlist.isLiked,
-          index: ti,
-          prev: job.lastSongId ?? null,
-        });
-      }
-
-      job.done++;
-      if (job.done % 5 === 0) persistImportState(userId, job, playlists, pli, ti + 1);
-    }
+  // Every track still to do, in export order.
+  const queue = [];
+  for (let pli = startPli; pli < playlists.length; pli++) {
+    for (let ti = pli === startPli ? startTi : 0; ti < playlists[pli].tracks.length; ti++) queue.push({ pli, ti });
   }
 
+  // Up to importConcurrency() tracks are being found/downloaded at any moment
+  // (resolveTrack), but each one is put into its playlist only here, in queue
+  // order, after the one before it — so downloads overlap while the playlist
+  // still comes out in export order, and everything that depends on order (a
+  // failure's neighbours, lastSongId, the saved resume point, the done count)
+  // works exactly as when tracks went one at a time.
+  // One AbortController for the whole run: /cancel stops every download in
+  // flight at once.
+  const controller = new AbortController();
+  jobAbortControllers.set(userId, controller);
+  const ctx = { db, lib, signal: controller.signal, byTrack: new Map(), byVideo: new Map() };
+  const width = importConcurrency();
+  const outcomes = new Map(); // queue index -> Promise<{ song } | { error }> (never rejects)
+  let started = 0;
+  // Called only past the pause/cancel checks below, so nothing new starts while
+  // paused or cancelling; whatever is already running finishes (or is aborted).
+  const startMore = (upTo) => {
+    while (started < Math.min(queue.length, upTo)) {
+      const { pli, ti } = queue[started];
+      outcomes.set(started, resolveTrack(ctx, playlists[pli].tracks[ti]).then((song) => ({ song }), (error) => ({ error })));
+      started++;
+    }
+  };
+
+  let playlist = null;
+  let playlistId = null;
+  for (let qi = 0; qi < queue.length; qi++) {
+    const { pli, ti } = queue[qi];
+    if (playlist !== playlists[pli]) {
+      playlist = playlists[pli];
+      playlistId = playlistIds[playlist.playlistName];
+      job.currentPlaylist = playlist.playlistName;
+      // The song the previous track of this list became — a failure's "prev".
+      // Kept (and saved) across a resume partway through a list.
+      if (ti === 0) job.lastSongId = null;
+    }
+    const track = playlist.tracks[ti];
+
+    // Pause: wait until resumed or cancelled
+    if (job.control === 'paused') {
+      job.status = 'paused';
+      job.currentTrack = null;
+      persistImportState(userId, job, playlists, pli, ti);
+      while (job.control === 'paused') {
+        await new Promise(r => setTimeout(r, 300));
+      }
+      if (job.control === 'cancel_requested') break;
+      job.status = 'running';
+    }
+    if (job.control === 'cancel_requested') break;
+
+    startMore(qi + width);
+    const label = track.videoId
+      ? track.name
+      : (track.artist ? `${track.artist} - ${track.name}` : track.name);
+    job.currentTrack = label;
+    const outcome = await outcomes.get(qi);
+    outcomes.delete(qi);
+
+    // A retried track carries the place it failed at. Its entry in job.errors
+    // is the live copy — closeGap keeps it current as its neighbours come back.
+    const failed = track._retry ? findFailure(job, track._retry) : null;
+    const place = failed?.retry || track._retry || null;
+
+    try {
+      if (outcome.error) throw outcome.error;
+      const song = outcome.song;
+
+      if (playlist.isLiked) {
+        const likedRow = db.prepare('SELECT data_json FROM user_data WHERE user_id = ? AND data_key = ?').get(userId, 'liked_songs');
+        const liked = likedRow ? JSON.parse(likedRow.data_json) : [];
+        if (insertSong(liked, song.id, place)) {
+          db.prepare(UPSERT_SQL).run(userId, 'liked_songs', JSON.stringify(liked));
+        }
+      } else {
+        const row = db.prepare('SELECT data_json FROM user_data WHERE user_id = ? AND data_key = ?').get(userId, 'playlists');
+        const userPlaylists = row ? JSON.parse(row.data_json) : [];
+        const pl = userPlaylists.find(p => p.id === playlistId);
+        if (pl && insertSong(pl.songs, song.id, place)) {
+          db.prepare(UPSERT_SQL).run(userId, 'playlists', JSON.stringify(userPlaylists));
+        }
+      }
+
+      if (failed) {
+        job.errors.splice(job.errors.indexOf(failed), 1);
+        closeGap(job, place, song.id);
+      } else if (!track._retry) {
+        fillNext(job, playlist, song.id);
+        job.lastSongId = song.id;
+      }
+    } catch (err) {
+      if (err.cancelled) {
+        // Deliberately stopped, not failed — doesn't count toward done,
+        // doesn't show up in the failed-tracks list. job.control was set
+        // to 'cancel_requested' by /cancel before it aborted this, so the
+        // status line below already resolves to 'cancelled'.
+        break;
+      }
+      console.log(`[import] FAILED "${label}": ${err.message}`);
+      const { _retry, ...plain } = track;
+      recordFailure(job, label, err.message, place || {
+        track: plain,
+        playlist: playlist.playlistName,
+        playlistId: playlistId || null,
+        isLiked: !!playlist.isLiked,
+        index: ti,
+        prev: job.lastSongId ?? null,
+      });
+    }
+
+    job.done++;
+    if (job.done % 5 === 0) persistImportState(userId, job, playlists, pli, ti + 1);
+  }
+
+  if (job.control === 'cancel_requested') controller.abort(); // anything still running from the window
   jobAbortControllers.delete(userId);
   job.status = job.control === 'cancel_requested' ? 'cancelled' : 'done';
   job.currentTrack = null;
@@ -889,20 +950,36 @@ function confirmPreview(req, res) {
 router.post('/confirm', confirmPreview);
 router.post('/youtube/confirm', confirmPreview);
 
+// Changes just the saved status, straight away — the full state is only saved
+// every few tracks, and whether a restart carries an import on by itself
+// depends on this (see resumeInterruptedImports).
+function setSavedStatus(userId, status) {
+  try {
+    const db = getDb();
+    const row = db.prepare('SELECT data_json FROM user_data WHERE user_id = ? AND data_key = ?').get(userId, 'import_job');
+    if (!row) return;
+    db.prepare(UPSERT_SQL).run(userId, 'import_job', JSON.stringify({ ...JSON.parse(row.data_json), status }));
+  } catch {}
+}
+
 router.post('/pause', (req, res) => {
   const job = importJobs.get(req.user.id);
   if (!job || job.status !== 'running') return res.status(400).json({ error: 'No running import' });
   job.control = 'paused';
+  setSavedStatus(req.user.id, 'paused'); // a restart now must not carry it on
   res.json({ ok: true });
 });
 
 router.post('/resume', (req, res) => {
   const job = importJobs.get(req.user.id);
-  if (job && job.status === 'paused') {
+  if (job && (job.status === 'paused' || job.control === 'paused')) {
     job.control = 'running';
     job.status = 'running';
+    setSavedStatus(req.user.id, 'running');
     return res.json({ ok: true });
   }
+  // Already going — restoring the saved copy would run the same import twice.
+  if (job && job.status === 'running') return res.status(400).json({ error: 'The import is already running' });
 
   // No in-memory job — try to restore from DB and resume
   const db = getDb();
@@ -916,6 +993,13 @@ router.post('/resume', (req, res) => {
     return res.status(400).json({ error: 'Nothing left to resume' });
   }
 
+  restoreImport(req.user.id, state);
+  res.json({ ok: true });
+});
+
+// Puts a saved import back to work: the job as it was, carried on from the
+// saved point (tracks done since then are found in the library straight away).
+function restoreImport(userId, state) {
   const restoredJob = {
     status: 'running',
     done: state.done || 0,
@@ -927,15 +1011,39 @@ router.post('/resume', (req, res) => {
     retrying: !!state.retrying,
     lastSongId: state.lastSongId ?? null,
   };
-  importJobs.set(req.user.id, restoredJob);
+  importJobs.set(userId, restoredJob);
 
-  runImport(req.user.id, state.playlists, state.playlistIndex || 0, state.trackIndex || 0).catch(err => {
-    const j = importJobs.get(req.user.id);
+  runImport(userId, state.playlists, state.playlistIndex || 0, state.trackIndex || 0).catch(err => {
+    const j = importJobs.get(userId);
     if (j) { j.status = 'error'; j.errorMessage = err.message; }
   });
+}
 
-  res.json({ ok: true });
-});
+// An import that was still running when the server stopped (a deploy, a
+// restart) carries on by itself once the server is back — the person importing
+// shouldn't have to notice, let alone press Resume. One they paused stays
+// paused: its saved status is 'paused' (see setSavedStatus).
+function resumeInterruptedImports() {
+  let rows;
+  try {
+    rows = getDb().prepare("SELECT user_id, data_json FROM user_data WHERE data_key = 'import_job'").all();
+  } catch (err) {
+    console.error('[import] could not check for interrupted imports:', err.message);
+    return 0;
+  }
+  let resumed = 0;
+  for (const row of rows) {
+    if (importJobs.has(row.user_id)) continue; // already resumed by hand
+    let state;
+    try { state = JSON.parse(row.data_json); } catch { continue; }
+    if (state.status !== 'running' || !state.playlists?.length) continue;
+    console.log(`[import] carrying on an import interrupted by a restart (${state.done || 0}/${state.total || 0} done)`);
+    restoreImport(row.user_id, state);
+    resumed++;
+  }
+  return resumed;
+}
+router.resumeInterruptedImports = resumeInterruptedImports;
 
 router.post('/cancel', (req, res) => {
   const job = importJobs.get(req.user.id);
