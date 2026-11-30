@@ -52,9 +52,6 @@ services:
     volumes:
       - ${MUSIC_DIR:-./music}:/music
       - db_data:/app/data
-      # Optional: a throwaway YouTube account's cookies (youtube-cookies.txt) —
-      # see youtube-cookies/README.md. Read-only; never committed.
-      - ./youtube-cookies:/app/cookies:ro
     environment:
       - PORT=3001
       - MUSIC_DIR=/music
@@ -80,13 +77,6 @@ services:
       - COVER_CACHE_MB=${COVER_CACHE_MB:-192}
       # Songs an import works on at once (1 = one at a time) — see .env.example.
       - IMPORT_CONCURRENCY=${IMPORT_CONCURRENCY:-3}
-      # Getting past YouTube's bot check — all optional, see .env.example.
-      # (YTDLP_RATE_LIMIT used to be in .env without ever reaching the backend.)
-      - YTDLP_RATE_LIMIT=${YTDLP_RATE_LIMIT:-}
-      - YTDLP_COOKIES_MODE=${YTDLP_COOKIES_MODE:-fallback}
-      - YOUTUBE_BULK_PER_HOUR=${YOUTUBE_BULK_PER_HOUR:-}
-      - YOUTUBE_BULK_GAP_SECONDS=${YOUTUBE_BULK_GAP_SECONDS:-}
-      - GLUETUN_API_KEY=${GLUETUN_API_KEY:-}
     # Node rather than curl/wget — the image has node by definition, and busybox
     # wget's exit codes are less precise about what actually failed.
     healthcheck:

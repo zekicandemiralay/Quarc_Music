@@ -248,13 +248,4 @@ router.post('/reorganize', async (req, res) => {
   res.json({ total: songs.length, moved, skipped, errors });
 });
 
-// How downloads from YouTube are going: the last hour's downloads and refusals
-// (and by which way — see services/ytdlp.js), the pacing in force, the cookie
-// file, and the last VPN reconnect. check.sh prints this.
-router.get('/youtube', (_req, res) => {
-  const { stats } = require('../services/youtubeAccess');
-  const { accessWays } = require('../services/ytdlp');
-  res.json({ ...stats(), ways: accessWays() });
-});
-
 module.exports = router;

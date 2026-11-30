@@ -5,13 +5,11 @@ const AdmZip = require('adm-zip');
 const path = require('path');
 const { v4: uuidv4 } = require('uuid');
 const { requireAuth } = require('../middleware/auth');
-const { findCandidates, downloadAudio, downloadAudioWithRetry, isYoutubeBlock, checkYoutubeAccess, versionStem } = require('../services/ytdlp');
-const { searchBest: searchYoutubeMusic } = require('../services/ytmusic');
-const { pace, reconnectVpn } = require('../services/youtubeAccess');
+const { findCandidates, downloadAudio, downloadAudioWithRetry, isYoutubeBlock, checkYoutubeAccess } = require('../services/ytdlp');
 const { scanFile } = require('../services/scanner');
 const { analyzeLoudness, applyGain } = require('../services/loudness');
 const { startLyricsLookup, attachLyrics } = require('../services/lyrics');
-const { songMatchKey, normalizeWords } = require('../services/textClean');
+const { songMatchKey } = require('../services/textClean');
 const { findSongForVideo } = require('../lib/librarySong');
 const { getDb, setSongVideoId } = require('../db');
 
@@ -342,23 +340,17 @@ function createBlockGate(job) {
     const w = waiters; waiters = [];
     w.forEach((resolve) => resolve());
   };
-  // Still blocked? Ask gluetun for a fresh VPN connection (when that's set up —
-  // see services/youtubeAccess.js; it has its own cooldown) and check again.
-  const recheck = async () => {
-    if (stopped) return;
-    let access = await check();
-    if (access !== 'ok' && !stopped && (await reconnectVpn())) access = await check();
-    if (stopped) return;
-    if (access === 'ok') {
-      console.log('[import] YouTube is letting downloads through again — carrying on');
-      open();
-    } else {
-      scheduleCheck();
-    }
-  };
   const scheduleCheck = () => {
     if (stopped) return;
-    timer = setTimeout(recheck, blockRetryMs());
+    timer = setTimeout(async () => {
+      if (stopped) return;
+      if ((await check()) === 'ok') {
+        console.log('[import] YouTube is letting downloads through again — carrying on');
+        open();
+      } else {
+        scheduleCheck();
+      }
+    }, blockRetryMs());
   };
 
   return {
@@ -383,11 +375,7 @@ function createBlockGate(job) {
         closed = true;
         job.blockedSince = new Date().toISOString();
         console.log(`[import] YouTube is blocking downloads (${access}) — waiting, checking again every ${Math.round(blockRetryMs() / 1000)}s`);
-        // A fresh VPN connection straight away if possible; otherwise wait and check.
-        reconnectVpn().then((did) => {
-          if (stopped || !closed) return;
-          if (did) recheck(); else scheduleCheck();
-        });
+        scheduleCheck();
       }
       return true;
     },
@@ -426,69 +414,26 @@ function fetchVideo(ctx, videoId, download) {
   return p;
 }
 
-// ── Finding the video ──────────────────────────────────────────────────────
-// YouTube Music's own catalogue first: one light request to its "songs" search
-// instead of 1-3 yt-dlp searches (each a heavy process that solves YouTube's
-// script challenge, and each counting against YouTube's limit). It's usually
-// the better pick too — the actual track by the right artist, not a music
-// video, a live cut, or someone else's song with the same name. Taken only when
-// it's a strong match AND the same version as asked for (live, acoustic, remix…
-// in the title or album must agree); otherwise — or when YouTube Music can't be
-// reached — the yt-dlp search runs as before.
-const CATALOGUE_STRONG = 0.85;
-const SAME_SONG_VERSIONS = new Set(['remaster', 'radio', 'edit', 'extended']); // still the same recording, near enough
-const versionsIn = (...texts) => new Set(texts.flatMap((t) => normalizeWords(t)).map(versionStem).filter((v) => v && !SAME_SONG_VERSIONS.has(v)));
-
-async function catalogueMatch(ctx, track) {
-  try {
-    await pace('lookup', { bulk: true, signal: ctx.signal });
-    const best = await searchYoutubeMusic(track.artist, track.name);
-    if (!best || best.score < CATALOGUE_STRONG) return null;
-    const wanted = versionsIn(track.name, track.album);
-    const got = versionsIn(best.title);
-    if ([...got].some((v) => !wanted.has(v)) || [...wanted].some((v) => !got.has(v))) return null;
-    console.log(`[import] "${track.artist ? track.artist + ' - ' : ''}${track.name}" -> YouTube Music: "${best.artist || '?'} - ${best.title}" (${best.id}, ${best.score.toFixed(2)})`);
-    return { id: best.id, title: best.title };
-  } catch (err) {
-    if (err.cancelled) throw err;
-    return null; // unreachable / changed — the yt-dlp search below still works
-  }
-}
-
-// A Spotify track has no YouTube id, so: find the video, then download it —
-// unless that exact video is already in the library, in which case that song
-// IS this track and nothing is downloaded. yt-dlp's runner-ups are only tried
-// when the pick turns out to be a dead video (see findCandidates).
+// A Spotify track has no YouTube id, so: search, then take the best-scoring
+// video — unless that exact video is already in the library, in which case that
+// song IS this track and nothing is downloaded. The runner-ups are only tried
+// when the top pick turns out to be a dead video (see findCandidates).
 async function searchAndFetch(ctx, track) {
+  const candidates = await findCandidates(track.artist, track.name, track.album, track.durationSecs || null);
+  if (ctx.signal.aborted) throw cancelledError();
   let lastErr;
-  const tried = new Set();
-  const fetchCandidate = async (candidate) => {
-    tried.add(candidate.id);
+  for (const candidate of candidates) {
     const have = findSongForVideo(ctx.db, candidate.id);
     if (have) return have;
     try {
-      return await fetchVideo(ctx, candidate.id, () => throughBlocks(ctx, () => downloadAudio(candidate.id, MUSIC_DIR(), () => {}, ctx.signal, { bulk: true })));
+      return await fetchVideo(ctx, candidate.id, () => throughBlocks(ctx, () => downloadAudio(candidate.id, MUSIC_DIR(), () => {}, ctx.signal)));
     } catch (err) {
       if (err.cancelled) throw err;
       lastErr = err;
       console.log(`[import] candidate "${candidate.title}" (${candidate.id}) failed: ${err.message}`);
-      return null;
     }
-  };
-
-  const pick = await catalogueMatch(ctx, track);
-  if (pick) {
-    const song = await fetchCandidate(pick);
-    if (song) return song;
   }
-  const candidates = await findCandidates(track.artist, track.name, track.album, track.durationSecs || null, { bulk: true, signal: ctx.signal });
-  if (ctx.signal.aborted) throw cancelledError();
-  for (const candidate of candidates) {
-    if (tried.has(candidate.id)) continue;
-    const song = await fetchCandidate(candidate);
-    if (song) return song;
-  }
-  throw lastErr || new Error('No search results');
+  throw lastErr;
 }
 
 // The song for a track that isn't in the library yet. ctx.signal (the job's
@@ -499,7 +444,7 @@ async function searchAndFetch(ctx, track) {
 // see services/ytdlp.js).
 async function downloadWithRetry(ctx, track, maxAttempts = 3) {
   if (track.videoId) {
-    return fetchVideo(ctx, track.videoId, () => throughBlocks(ctx, () => downloadAudioWithRetry(track.videoId, MUSIC_DIR(), () => {}, maxAttempts, ctx.signal, { bulk: true })));
+    return fetchVideo(ctx, track.videoId, () => throughBlocks(ctx, () => downloadAudioWithRetry(track.videoId, MUSIC_DIR(), () => {}, maxAttempts, ctx.signal)));
   }
 
   let lastErr;

@@ -72,25 +72,6 @@ if [ -z "$BACKEND_CID" ] || [ -z "$GLUETUN_CID" ]; then
   exit 0
 fi
 
-# ── Once a day: the newest yt-dlp and PO-token plugin ──────────────────────
-# YouTube changes what it checks for all the time and yt-dlp ships fixes for it
-# within days — waiting for the next deploy to pick them up meant running with
-# a known-broken version in between. The PO-token server image is refreshed in
-# the same step, since its version has to match the plugin's. Only something
-# that actually changed gets restarted (pip and `up -d` are no-ops otherwise).
-UPDATE_STATE_FILE=".autoheal_last_update"
-UPDATE_LAST=0
-[ -f "$UPDATE_STATE_FILE" ] && UPDATE_LAST=$(cat "$UPDATE_STATE_FILE" 2>/dev/null)
-[ -z "$UPDATE_LAST" ] && UPDATE_LAST=0
-if [ $(( $(date +%s) - UPDATE_LAST )) -ge 86400 ]; then
-  date +%s > "$UPDATE_STATE_FILE"
-  YTDLP_BEFORE=$(docker exec "$BACKEND_CID" yt-dlp --version 2>/dev/null | tr -d '\r\n')
-  docker exec "$BACKEND_CID" pip3 install --quiet --break-system-packages --upgrade yt-dlp bgutil-ytdlp-pot-provider >/dev/null 2>&1
-  YTDLP_AFTER=$(docker exec "$BACKEND_CID" yt-dlp --version 2>/dev/null | tr -d '\r\n')
-  docker compose pull -q bgutil-provider >/dev/null 2>&1 && docker compose up -d --no-deps bgutil-provider >/dev/null 2>&1
-  echo "[$(ts)] Daily update: yt-dlp ${YTDLP_BEFORE:-?} → ${YTDLP_AFTER:-?}, PO-token plugin and server refreshed"
-fi
-
 cooldown_ok() {
   local last=0
   [ -f "$STATE_FILE" ] && last=$(cat "$STATE_FILE" 2>/dev/null)
