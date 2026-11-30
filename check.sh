@@ -432,7 +432,63 @@ else
   info "$(echo "$DL_ERR" | tail -3)"
 fi
 
-info "YTDLP_RATE_LIMIT: ${YTDLP_RATE_LIMIT:-unlimited (not set)}"
+# What the backend actually has — .env alone used to say "2M" while the value
+# never reached the container.
+BACKEND_RATE=$(dexec backend sh -c 'echo "$YTDLP_RATE_LIMIT"' 2>/dev/null | tr -d '\r\n')
+info "YTDLP_RATE_LIMIT in backend: ${BACKEND_RATE:-unlimited (not set)}"
+
+# The fallback the backend uses when YouTube refuses the normal way: the mweb
+# client with a PO token from bgutil (yt-dlp's PO-Token guide: "Use a PO Token
+# Provider plugin to provide the mweb client with a PO Token for GVS requests").
+# mweb's formats need that token, so this passing means the token really is
+# being made and used — not just that the provider's port answers.
+info "Testing the fallback way (mweb client + PO token), details only..."
+POT_OUT=$(dexec backend sh -c 'timeout 75 yt-dlp -v --simulate -f "ba/b" --no-playlist --proxy http://gluetun:8888 --js-runtimes node --extractor-args "youtubepot-bgutilhttp:base_url=http://bgutil-provider:4416" --extractor-args "youtube:player_client=mweb" "https://www.youtube.com/watch?v=zMaNfqfsMtE" 2>&1; echo "__EXIT:$?"')
+POT_RC=$(echo "$POT_OUT" | grep -oP '__EXIT:\K[0-9]+' | tail -1)
+if echo "$POT_OUT" | grep -qiE "not a bot|try again later"; then
+  fail "mweb + PO token is refused too — YouTube is blocking this VPN exit (cookies or a new exit needed)"
+elif echo "$POT_OUT" | grep -qiE "PO Token which was not provided|po token.*(not provided|missing)"; then
+  fail "mweb needs a PO token and none was provided — the bgutil plugin/server isn't working (versions out of step? run: bash autoheal.sh after rm -f .autoheal_last_update)"
+elif [ "$POT_RC" = "0" ]; then
+  ok "mweb client + PO token works (the bot-check fallback is ready)"
+else
+  warn "mweb + PO token test inconclusive (exit ${POT_RC:-?}): $(echo "$POT_OUT" | grep -E '^ERROR' | tail -1 | cut -c1-160)"
+fi
+
+# How downloads have actually been going (backend's own numbers).
+if [ "$AUTHED" = "true" ]; then
+  YT_HEALTH=$(curl -sk --max-time 10 -b "$COOKIE" "${BASE}/api/admin/youtube" 2>/dev/null || echo "")
+  YT_SUMMARY=$(echo "$YT_HEALTH" | python3 -c "
+import sys, json
+from datetime import datetime, timezone
+d = json.load(sys.stdin)
+h = d.get('lastHour', {}); w = d.get('ways', {}); c = w.get('cookies', {}); p = d.get('pacing', {}); v = d.get('vpnReconnect', {})
+by = ', '.join(f\"{k}: {x['ok']} ok / {x['refused']} refused\" for k, x in (h.get('byWay') or {}).items()) or 'none yet'
+print(f\"LAST|{h.get('downloadsStarted',0)} downloads in the last hour - {h.get('ok',0)} ok, {h.get('refused',0)} refused by YouTube ({by})\")
+print(f\"REFUSED|{h.get('refused',0)}\")
+print(f\"WAYS|order now: {' -> '.join(w.get('order') or [])}{'  (preferring ' + w['preferred'] + ')' if w.get('preferred') else ''}\")
+if c.get('present'):
+    age = ''
+    if c.get('modified'):
+        days = (datetime.now(timezone.utc) - datetime.fromisoformat(c['modified'].replace('Z','+00:00'))).days
+        age = f', exported {days} day(s) ago'
+    state = 'valid' if c.get('valid') else 'NOT a Netscape cookie file - ignored'
+    print(f\"COOKIES|account cookies: {state}, mode {c.get('mode')}{age}\")
+else:
+    print(f\"COOKIES|no account cookies (optional - see youtube-cookies/README.md), mode {c.get('mode')}\")
+print(f\"PACE|imports paced: {p.get('bulkPerHour')}/hour, {p.get('bulkGapSeconds')}s apart; {p.get('waiting',0)} waiting now\")
+last = v.get('last') or {}
+lr = f\" - last: {last.get('at','')[:16]} {last.get('before') or '?'} -> {last.get('after') or '?'}{' (error: ' + last['error'] + ')' if last.get('error') else ''}\" if last else ''
+print(f\"VPN|automatic VPN reconnect: {'on' if v.get('configured') else 'off (optional - see docker-compose.gluetun-control.example.yml)'}{lr}\")
+" 2>/dev/null)
+  if [ -z "$YT_SUMMARY" ]; then
+    warn "GET /api/admin/youtube → no data (backend not updated?)"
+  else
+    REFUSED_N=$(echo "$YT_SUMMARY" | grep '^REFUSED|' | cut -d'|' -f2)
+    if [ "${REFUSED_N:-0}" -gt 0 ] 2>/dev/null; then warn "$(echo "$YT_SUMMARY" | grep '^LAST|' | cut -d'|' -f2-)"; else ok "$(echo "$YT_SUMMARY" | grep '^LAST|' | cut -d'|' -f2-)"; fi
+    for k in WAYS COOKIES PACE VPN; do info "$(echo "$YT_SUMMARY" | grep "^$k|" | cut -d'|' -f2-)"; done
+  fi
+fi
 
 # Verify YTDLP_PROXY is set inside the backend container
 # (if missing, all yt-dlp calls bypass the VPN and hit YouTube directly)

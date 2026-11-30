@@ -636,6 +636,23 @@ else
   warn "POST /api/import/retry → skipped: the last import has ${RT_COUNT} failed track(s) a retry would really download"
 fi
 
+# YouTube access health (admin): the last hour's downloads/refusals, the ways
+# being tried (normal → mweb + PO token → account cookies), pacing, VPN reconnect.
+# Read-only — never starts anything.
+YT_H=$(api -b "$COOKIE" "${BASE}/api/admin/youtube")
+YT_H_OK=$(echo "$YT_H" | python3 -c "
+import sys,json
+d=json.load(sys.stdin)
+w=d.get('ways',{}); h=d.get('lastHour',{}); c=w.get('cookies',{})
+ok = isinstance(h.get('downloadsStarted'),int) and isinstance(w.get('order'),list) and 'default' in w['order'] + ['account'] and c.get('mode') in ('off','fallback','always') and 'configured' in d.get('vpnReconnect',{}) and 'apikey' not in json.dumps(d).lower()
+print('yes' if ok else 'no')
+" 2>/dev/null || echo "no")
+if [ "$YT_H_OK" = "yes" ]; then
+  pass "GET /api/admin/youtube → download health, ways ($(echo "$YT_H" | python3 -c "import sys,json; print(' > '.join(json.load(sys.stdin)['ways']['order']))" 2>/dev/null)), cookies + VPN-reconnect status"
+else
+  fail "GET /api/admin/youtube → unexpected: ${YT_H:0:160}"
+fi
+
 # ════════════════════════════════════════════════════════════
 hdr "Queue & Player (API layer)"
 # ════════════════════════════════════════════════════════════

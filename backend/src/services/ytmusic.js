@@ -193,8 +193,10 @@ async function searchBest(artist, title, { songsOnly = true } = {}) {
   for (const item of collect(data, 'musicResponsiveListItemRenderer').slice(0, 5)) {
     const [id] = collect(item, 'videoId');
     if (!id) continue;
-    const score = matchScore(wantArtist, wantTitle, itemArtist(item), itemTitle(item));
-    if (!best || score > best.score) best = { id, score };
+    const gotTitle = itemTitle(item);
+    const gotArtist = itemArtist(item);
+    const score = matchScore(wantArtist, wantTitle, gotArtist, gotTitle);
+    if (!best || score > best.score) best = { id, score, title: gotTitle, artist: gotArtist };
   }
   return best && best.score > 0 ? best : null;
 }
@@ -289,4 +291,4 @@ async function relatedTracks(artist, title, videoId = null) {
   }
 }
 
-module.exports = { relatedTracks, findVideoId, resolveVideoId, radioQueue, lastFailureReason, MIN_MATCH };
+module.exports = { relatedTracks, findVideoId, resolveVideoId, searchBest, radioQueue, lastFailureReason, MIN_MATCH, STRONG_MATCH };

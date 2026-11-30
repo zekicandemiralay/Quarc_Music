@@ -1,6 +1,8 @@
 const { spawn } = require('child_process');
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
+const youtubeAccess = require('./youtubeAccess');
 const { v4: uuidv4 } = require('uuid');
 
 const PROXY_ARGS = process.env.YTDLP_PROXY ? ['--proxy', process.env.YTDLP_PROXY] : [];
@@ -170,12 +172,14 @@ const HARD_TIMEOUT_MS = 5 * 60 * 1000;
 // to wait for it to finish, time out, or for the whole server to restart,
 // and even a timeout only abandoned the js-side Promise while the real
 // yt-dlp process kept running untracked, writing to disk indefinitely.
-function downloadAudio(videoId, outputDir, onProgress, signal) {
+// One attempt, one way of asking (wayArgs — see downloadAudio below).
+function downloadOnce(videoId, outputDir, onProgress, signal, wayArgs = []) {
   return new Promise((resolve, reject) => {
     const tmpDir = path.join(outputDir, '.importing', uuidv4());
     fs.mkdirSync(tmpDir, { recursive: true });
 
     const proc = spawn('yt-dlp', [
+      ...wayArgs,
       `https://www.youtube.com/watch?v=${videoId}`,
       '-x',
       '--audio-format', 'mp3',
@@ -310,6 +314,109 @@ function downloadAudio(videoId, outputDir, onProgress, signal) {
 
     proc.on('error', (err) => finish(() => { cleanupTemp(); reject(err); }));
   });
+}
+
+// ── Ways of asking YouTube for a video ──────────────────────────────────────
+// Tried in order when YouTube answers with the bot check or its rate limit
+// (isYoutubeBlock below), each a fallback for the one before:
+//  1. 'default' — yt-dlp's own choice of YouTube clients, which "do not
+//     currently require a PO Token" (yt-dlp wiki).
+//  2. 'mweb' — the mobile-web client WITH a PO token from the bgutil sidecar:
+//     what yt-dlp's PO-Token guide recommends "if you are having issues with
+//     the default clients". (With only the default clients, the sidecar is
+//     barely used at all.)
+//  3. 'account' — a logged-in account's cookies, if a cookie file is present
+//     (YTDLP_COOKIES_FILE, see .env.example — use a throwaway account: yt-dlp's
+//     wiki warns an account used this way can be banned). A separate, higher
+//     limit (~2000 videos/hour vs ~300), and the literal answer to "Sign in
+//     to confirm …". YTDLP_COOKIES_MODE: 'fallback' (default) = only after the
+//     two above were refused; 'always' = first, for everything; 'off' = never.
+// Whichever way last worked goes first for the next 15 minutes, so a block
+// doesn't cost an extra refused request on every single download; after that
+// the normal order is tried again.
+const COOKIES_FILE = () => process.env.YTDLP_COOKIES_FILE || '/app/cookies/youtube-cookies.txt';
+function cookiesMode() {
+  const m = String(process.env.YTDLP_COOKIES_MODE || 'fallback').toLowerCase();
+  return ['off', 'fallback', 'always'].includes(m) ? m : 'fallback';
+}
+let warnedBadCookies = false;
+function cookieFileStatus() {
+  const file = COOKIES_FILE();
+  try {
+    const st = fs.statSync(file);
+    const fd = fs.openSync(file, 'r');
+    const buf = Buffer.alloc(64);
+    const n = fs.readSync(fd, buf, 0, 64, 0);
+    fs.closeSync(fd);
+    // yt-dlp's FAQ: the first line "must be either `# HTTP Cookie File` or `# Netscape HTTP Cookie File`".
+    const valid = /^# (Netscape )?HTTP Cookie File/.test(buf.slice(0, n).toString('utf8').replace(/^\uFEFF/, ''));
+    if (!valid && !warnedBadCookies) {
+      warnedBadCookies = true;
+      console.warn(`[yt] ${file} is not a Netscape cookie file (first line must be "# Netscape HTTP Cookie File") — not using it`);
+    }
+    return { present: true, valid, modified: st.mtime.toISOString(), file };
+  } catch {
+    return { present: false, valid: false, modified: null, file };
+  }
+}
+const accountUsable = () => cookiesMode() !== 'off' && cookieFileStatus().valid;
+const usingAccountForEverything = () => cookiesMode() === 'always' && accountUsable();
+
+const WAYS = {
+  default: () => ({ args: [] }),
+  mweb: () => ({ args: ['--extractor-args', 'youtube:player_client=mweb'] }),
+  // A private copy per run: yt-dlp writes cookies back into the file it was
+  // given, and several downloads at once would overwrite each other's — the
+  // original stays exactly as exported (mounted read-only).
+  account: () => {
+    const tmp = path.join(os.tmpdir(), `yt-cookies-${uuidv4()}.txt`);
+    fs.copyFileSync(COOKIES_FILE(), tmp);
+    return { args: ['--cookies', tmp], cleanup: () => fs.rm(tmp, { force: true }, () => {}) };
+  },
+};
+const PREFER_MS = 15 * 60 * 1000;
+let preferred = null; // { way, until }
+function prefer(way) { preferred = { way, until: Date.now() + PREFER_MS }; }
+function waysToTry() {
+  const account = accountUsable();
+  let guest = ['default', 'mweb'];
+  const p = preferred && preferred.until > Date.now() ? preferred.way : null;
+  if (p && guest.includes(p)) guest = [p, ...guest.filter((w) => w !== p)];
+  if (!account) return guest;
+  if (cookiesMode() === 'always') return ['account', ...guest];
+  return p === 'account' ? ['account', ...guest] : [...guest, 'account'];
+}
+
+// Downloads one video's audio, trying each way in turn while YouTube refuses
+// with the bot check / rate limit; any other failure is thrown at once.
+// bulk: true for imports — paced so they stay under YouTube's limit (see
+// services/youtubeAccess.js); a download someone is waiting for isn't.
+async function downloadAudio(videoId, outputDir, onProgress, signal, { bulk = false } = {}) {
+  await youtubeAccess.pace('download', { bulk, signal, usingAccount: usingAccountForEverything() });
+  let lastErr;
+  for (const way of waysToTry()) {
+    let w;
+    try {
+      w = WAYS[way]();
+    } catch (err) {
+      lastErr = err; // e.g. the cookie file disappeared
+      continue;
+    }
+    try {
+      const file = await downloadOnce(videoId, outputDir, onProgress, signal, w.args);
+      youtubeAccess.record({ ok: true, way });
+      prefer(way);
+      return file;
+    } catch (err) {
+      lastErr = err;
+      if (err.cancelled || !isYoutubeBlock(err)) throw err;
+      youtubeAccess.record({ ok: false, way, blocked: true });
+      console.log(`[yt] ${videoId}: YouTube refused the "${way}" way — trying the next one`);
+    } finally {
+      w.cleanup?.();
+    }
+  }
+  throw lastErr;
 }
 
 function downloadBySearch(query, outputDir, onProgress) {
@@ -542,7 +649,7 @@ async function searchAndDownload(artist, title, album, expectedSecs, outputDir, 
 // The search half of searchAndDownload: the YouTube videos worth trying for
 // this song, best first. Split out so an import can check each one against the
 // library before downloading it (see routes/import.js).
-async function findCandidates(artist, title, album, expectedSecs) {
+async function findCandidates(artist, title, album, expectedSecs, { bulk = false, signal } = {}) {
   const searchTitle = stripVersionWordsForSearch(title) || title;
 
   // Title alone is the most reliable search — prepending a wrong/generic artist
@@ -578,6 +685,7 @@ async function findCandidates(artist, title, album, expectedSecs) {
   for (const query of queries) {
     let candidates;
     try {
+      await youtubeAccess.pace('lookup', { bulk, signal });
       candidates = await searchYoutube(query, 10);
     } catch {
       continue;
@@ -654,7 +762,7 @@ function withTimeout(promise, ms, message) {
 // signal, when given, is checked before every attempt and passed into
 // downloadAudio so an abort reaches the in-flight process immediately
 // rather than waiting for the current attempt to time out on its own.
-async function downloadAudioWithRetry(videoId, outputDir, onProgress, maxAttempts = 3, signal) {
+async function downloadAudioWithRetry(videoId, outputDir, onProgress, maxAttempts = 3, signal, opts = {}) {
   let lastErr;
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     if (signal?.aborted) {
@@ -663,13 +771,15 @@ async function downloadAudioWithRetry(videoId, outputDir, onProgress, maxAttempt
       throw err;
     }
     try {
-      return await downloadAudio(videoId, outputDir, onProgress, signal);
+      return await downloadAudio(videoId, outputDir, onProgress, signal, opts);
     } catch (err) {
       lastErr = err;
       // A cancellation is a deliberate stop, not a transient hiccup worth
       // retrying — retrying it would mean immediately starting right back
-      // up on the very download the user just asked to stop.
-      if (err.cancelled) throw err;
+      // up on the very download the user just asked to stop. And a block has
+      // already been tried every way there is (downloadAudio); asking again
+      // 4 and 8 seconds later only spends more of the limit it's about.
+      if (err.cancelled || isYoutubeBlock(err)) throw err;
       if (attempt < maxAttempts - 1) {
         await new Promise(r => setTimeout(r, 4000 * (attempt + 1))); // 4s, 8s backoff
       }
@@ -681,8 +791,11 @@ async function downloadAudioWithRetry(videoId, outputDir, onProgress, maxAttempt
 // YouTube refusing this server's (VPN exit's) address, as opposed to one video
 // being unavailable: the bot check, or rate limiting. Deliberately NOT every
 // "Sign in to confirm …": "Sign in to confirm your age" is about the video
-// (age-restricted), and waiting would never fix it.
-const YOUTUBE_BLOCK = /not a bot|HTTP Error 429|Too Many Requests/i;
+// (age-restricted), and waiting would never fix it. "This content isn't
+// available, try again later" is YouTube's rate limit (yt-dlp wiki: "caused
+// by your YouTube guest session or account exceeding the YouTube video request
+// rate limit") — not to be confused with a plain "Video unavailable".
+const YOUTUBE_BLOCK = /not a bot|HTTP Error 429|Too Many Requests|isn.t available, try again later/i;
 const isYoutubeBlock = (err) => YOUTUBE_BLOCK.test(err?.message || '');
 
 // Can this server get videos from YouTube right now? Asks for an ordinary
@@ -692,8 +805,26 @@ const isYoutubeBlock = (err) => YOUTUBE_BLOCK.test(err?.message || '');
 // served from caches that skip the bot check). Resolves 'ok', 'blocked' (the
 // bot check / rate limit), or 'error' (anything else — e.g. the VPN is
 // reconnecting). Never rejects.
+// Tries each way (see downloadAudio) like a download would: 'ok' as soon as one
+// works (and that way goes first for the next downloads).
 const CANARY_VIDEO = 'zMaNfqfsMtE';
-function checkYoutubeAccess(timeoutMs = 60000) {
+async function checkYoutubeAccess(timeoutMs = 60000) {
+  let sawBlock = false;
+  for (const way of waysToTry()) {
+    let w;
+    try { w = WAYS[way](); } catch { continue; }
+    try {
+      const result = await canaryOnce(w.args, timeoutMs);
+      if (result === 'ok') { prefer(way); return 'ok'; }
+      if (result === 'blocked') sawBlock = true;
+    } finally {
+      w.cleanup?.();
+    }
+  }
+  return sawBlock ? 'blocked' : 'error';
+}
+
+function canaryOnce(wayArgs, timeoutMs) {
   return new Promise((resolve) => {
     let out = '';
     let settled = false;
@@ -703,6 +834,7 @@ function checkYoutubeAccess(timeoutMs = 60000) {
       proc = spawn('yt-dlp', [
         `https://www.youtube.com/watch?v=${CANARY_VIDEO}`,
         '--simulate', '-f', 'ba/b', '--no-playlist', '--no-warnings',
+        ...wayArgs,
         ...PROXY_ARGS, ...JS_ARGS, ...POT_ARGS, ...SOCKET_TIMEOUT_ARGS,
       ]);
     } catch {
@@ -716,4 +848,17 @@ function checkYoutubeAccess(timeoutMs = 60000) {
   });
 }
 
-module.exports = { searchYoutube, downloadAudio, downloadBySearch, searchAndDownload, findCandidates, withTimeout, downloadAudioWithRetry, isYoutubeBlock, checkYoutubeAccess };
+// For /api/admin/youtube: how downloads are being asked for right now.
+function accessWays() {
+  return {
+    order: waysToTry(),
+    preferred: preferred && preferred.until > Date.now() ? preferred.way : null,
+    cookies: { mode: cookiesMode(), ...cookieFileStatus() },
+  };
+}
+
+module.exports = {
+  searchYoutube, downloadAudio, downloadBySearch, searchAndDownload, findCandidates, withTimeout, downloadAudioWithRetry,
+  isYoutubeBlock, checkYoutubeAccess, versionStem, accessWays,
+  _resetWays: () => { preferred = null; warnedBadCookies = false; }, // tests only
+};
