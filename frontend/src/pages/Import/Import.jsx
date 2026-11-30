@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef } from 'react';
-import { Upload, CheckCircle, AlertCircle, Loader2, X, Music, Pause, Play, Square, Download, Heart, ListMusic } from 'lucide-react';
+import { Upload, CheckCircle, AlertCircle, Loader2, X, Music, Pause, Play, Square, Download, Heart, ListMusic, RotateCcw } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import useUserDataStore from '../../store/userDataStore';
 import { apiUrl } from '../../lib/apiUrl';
@@ -428,6 +428,34 @@ export default function Import() {
     await fetch('/api/import/cancel', { method: 'POST' });
   }
 
+  // The failed tracks get another go, as a new run of the same import: the
+  // failures stay listed and drop off one by one as they come back.
+  const [retryError, setRetryError] = useState(null);
+  const [retryStarting, setRetryStarting] = useState(false);
+  async function retryFailed() {
+    setRetryError(null);
+    setRetryStarting(true);
+    try {
+      const res = await fetch('/api/import/retry', { method: 'POST' });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      setJob((j) => ({
+        ...j,
+        status: 'running',
+        retrying: true,
+        done: 0,
+        total: data.tracks || 0,
+        currentTrack: null,
+        currentPlaylist: null,
+        playlists: (data.playlists || []).map((p) => p.name),
+      }));
+    } catch (err) {
+      setRetryError(err.message);
+    } finally {
+      setRetryStarting(false);
+    }
+  }
+
   const pct = job?.total > 0 ? Math.round((job.done / job.total) * 100) : 0;
 
   return (
@@ -551,7 +579,7 @@ export default function Import() {
               {job.status === 'cancelled' && <Square size={18} className="text-zinc-400" />}
               {job.status === 'error' && <AlertCircle size={18} className="text-red-400" />}
               <span className="text-white font-medium">
-                {job.status === 'running' && t('import.importing')}
+                {job.status === 'running' && (job.retrying ? t('import.retrying') : t('import.importing'))}
                 {job.status === 'paused' && (
                   job.currentTrack === null && job.done > 0
                     ? t('import.interrupted', { done: job.done, total: job.total })
@@ -633,6 +661,20 @@ export default function Import() {
                   </p>
                 ))}
               </div>
+              {['done', 'cancelled', 'error'].includes(job.status) && job.retryable > 0 && (
+                <div className="pt-2 space-y-1.5">
+                  <button
+                    onClick={retryFailed}
+                    disabled={retryStarting}
+                    className="w-full flex items-center justify-center gap-2 bg-zinc-800 text-white rounded-lg py-2 text-sm hover:bg-zinc-700 disabled:opacity-60 transition-colors"
+                  >
+                    {retryStarting ? <Loader2 size={14} className="animate-spin" /> : <RotateCcw size={14} />}
+                    {t('import.retryFailed')}
+                  </button>
+                  <p className="text-zinc-500 text-xs">{t('import.retryNote')}</p>
+                  {retryError && <p className="text-red-400 text-xs">{retryError}</p>}
+                </div>
+              )}
             </div>
           )}
 

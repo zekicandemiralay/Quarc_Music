@@ -11,23 +11,14 @@ const { startLyricsLookup, attachLyrics } = require('../services/lyrics');
 const { cleanArtist, songMatchKey } = require('../services/textClean');
 const { SONG_LIST_COLUMNS } = require('../lib/songColumns');
 const { forgetCover } = require('../lib/coverCache');
+const { findSongForVideo } = require('../lib/librarySong');
 const { requireAuth } = require('../middleware/auth');
 
 const MUSIC_DIR = process.env.MUSIC_DIR || '/music';
 
 // ── What the library already has ───────────────────────────────────────────
-// The library's copy of this exact YouTube video, if any. songs.video_id is
-// recorded on every download (and backfilled for older songs); the download
-// history covers anything that predates that column. Full row — server-side
-// use only (it has the file path); see forClient for what a client gets.
-function findSongForVideo(db, videoId) {
-  const direct = db.prepare('SELECT * FROM songs WHERE video_id = ? ORDER BY added_at LIMIT 1').get(videoId);
-  if (direct) return direct;
-  const prev = db.prepare(
-    "SELECT song_id FROM downloads WHERE video_id = ? AND status = 'done' AND song_id IS NOT NULL ORDER BY created_at DESC LIMIT 1"
-  ).get(videoId);
-  return prev ? db.prepare('SELECT * FROM songs WHERE id = ?').get(prev.song_id) || null : null;
-}
+// findSongForVideo (lib/librarySong.js) returns the full row — server-side use
+// only (it has the file path); see forClient for what a client gets.
 
 // What a client gets: the list columns, never the file path or lyrics text
 // (see lib/songColumns.js).

@@ -526,6 +526,23 @@ function stripVersionWordsForSearch(title) {
 // tracks), which can send YouTube search completely off-track; the real composer
 // often ends up in the album name instead, so it's tried as an extra search angle.
 async function searchAndDownload(artist, title, album, expectedSecs, outputDir, onProgress) {
+  const attempts = await findCandidates(artist, title, album, expectedSecs);
+  let lastErr;
+  for (const candidate of attempts) {
+    try {
+      return await downloadAudio(candidate.id, outputDir, onProgress);
+    } catch (err) {
+      lastErr = err;
+      console.log(`[import] candidate "${candidate.title}" (${candidate.id}) failed: ${err.message}`);
+    }
+  }
+  throw lastErr;
+}
+
+// The search half of searchAndDownload: the YouTube videos worth trying for
+// this song, best first. Split out so an import can check each one against the
+// library before downloading it (see routes/import.js).
+async function findCandidates(artist, title, album, expectedSecs) {
   const searchTitle = stripVersionWordsForSearch(title) || title;
 
   // Title alone is the most reliable search — prepending a wrong/generic artist
@@ -614,17 +631,7 @@ async function searchAndDownload(artist, title, album, expectedSecs, outputDir, 
   // top pick doesn't end up settling for a wildly wrong candidate lower down.
   const attempts = ranked.filter(c => c.score >= 0.3).slice(0, 5);
   if (!attempts.length) attempts.push(best);
-
-  let lastErr;
-  for (const candidate of attempts) {
-    try {
-      return await downloadAudio(candidate.id, outputDir, onProgress);
-    } catch (err) {
-      lastErr = err;
-      console.log(`[import] candidate "${candidate.title}" (${candidate.id}) failed: ${err.message}`);
-    }
-  }
-  throw lastErr;
+  return attempts;
 }
 
 function withTimeout(promise, ms, message) {
@@ -671,4 +678,4 @@ async function downloadAudioWithRetry(videoId, outputDir, onProgress, maxAttempt
   throw lastErr;
 }
 
-module.exports = { searchYoutube, downloadAudio, downloadBySearch, searchAndDownload, withTimeout, downloadAudioWithRetry };
+module.exports = { searchYoutube, downloadAudio, downloadBySearch, searchAndDownload, findCandidates, withTimeout, downloadAudioWithRetry };

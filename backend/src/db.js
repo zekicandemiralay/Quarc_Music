@@ -179,6 +179,20 @@ function initDb() {
     CREATE INDEX IF NOT EXISTS idx_downloads_user  ON downloads(user_id);
   `);
 
+  // Which library song a Spotify track (artist + title + album, as Spotify
+  // names it) turned into. Spotify exports carry no YouTube id, so without
+  // this every re-import — the same export again, a newer one, the same song
+  // in another playlist — has to search YouTube for every track just to find
+  // out it's already here. A row whose song has since been deleted is simply
+  // ignored (see routes/import.js).
+  database.exec(`
+    CREATE TABLE IF NOT EXISTS import_matches (
+      source_key TEXT PRIMARY KEY,
+      song_id TEXT NOT NULL,
+      created_at TEXT DEFAULT (datetime('now'))
+    );
+  `);
+
   // One row per unordered pair: 'pending' while only from_user_id has asked,
   // flipped to 'accepted' in place once to_user_id agrees — never a second
   // row for the same pair. A decline or an unfriend is just deleting the row;

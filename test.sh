@@ -607,6 +607,35 @@ else
   fail "POST /api/import/confirm → unexpected: ${CONF_BAD:0:120}"
 fi
 
+# "Try failed ones again". The status says how many failures can be retried and
+# lists each failure as just name + reason (the retry details stay server-side).
+# /retry itself is only probed when it can't start anything: nothing to retry →
+# 400, an import running → 409. If the last import left retryable failures,
+# calling it would really download them, so that case is skipped.
+IMP=$(api -b "$COOKIE" "${BASE}/api/import/status")
+IMP_RT=$(echo "$IMP" | python3 -c "
+import sys,json
+d=json.load(sys.stdin)
+if not d: print('none 0 ok')
+else:
+  clean=all(set(e.keys())<={'track','error'} for e in d.get('errors',[]))
+  print(d.get('status','?'), d.get('retryable','missing'), 'ok' if clean else 'leak')
+" 2>/dev/null || echo "? ? ?")
+read -r RT_STATUS RT_COUNT RT_CLEAN <<< "$IMP_RT"
+if [ "$RT_COUNT" = "missing" ]; then
+  fail "GET /api/import/status → no 'retryable' count (backend not updated?)"
+elif [ "$RT_CLEAN" = "leak" ]; then
+  fail "GET /api/import/status → failures carry internal retry details"
+elif [ "$RT_STATUS" = "running" ] || [ "$RT_STATUS" = "paused" ]; then
+  RETRY=$(api -b "$COOKIE" -X POST "${BASE}/api/import/retry")
+  if echo "$RETRY" | grep -q "already running"; then pass "POST /api/import/retry → refused while an import is running"; else fail "POST /api/import/retry while running → unexpected: ${RETRY:0:120}"; fi
+elif [ "$RT_COUNT" = "0" ]; then
+  RETRY=$(api -b "$COOKIE" -X POST "${BASE}/api/import/retry")
+  if echo "$RETRY" | grep -q "Nothing to try again"; then pass "POST /api/import/retry → nothing to retry (status reports 0 retryable)"; else fail "POST /api/import/retry → unexpected: ${RETRY:0:120}"; fi
+else
+  warn "POST /api/import/retry → skipped: the last import has ${RT_COUNT} failed track(s) a retry would really download"
+fi
+
 # ════════════════════════════════════════════════════════════
 hdr "Queue & Player (API layer)"
 # ════════════════════════════════════════════════════════════
