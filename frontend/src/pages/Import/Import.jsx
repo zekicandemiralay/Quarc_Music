@@ -171,7 +171,7 @@ function PlaylistSelector({ previewId, playlists, onCancel, onConfirm }) {
     setConfirming(true);
     setError('');
     try {
-      const res = await fetch('/api/import/youtube/confirm', {
+      const res = await fetch('/api/import/confirm', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ previewId, selected: [...selected] }),
@@ -241,7 +241,7 @@ function PlaylistSelector({ previewId, playlists, onCancel, onConfirm }) {
   );
 }
 
-function UploadSection({ accept, mimeTypes, endpoint, instructions, hint, onJobStart, preview, onPreview }) {
+function UploadSection({ accept, mimeTypes, endpoint, instructions, hint, onJobStart, onPreview }) {
   const { t } = useTranslation();
   const [files, setFiles] = useState([]);
   const [dragging, setDragging] = useState(false);
@@ -287,9 +287,10 @@ function UploadSection({ accept, mimeTypes, endpoint, instructions, hint, onJobS
       const res = await fetch(endpoint, { method: 'POST', body: form });
       const data = await res.json();
       if (!res.ok) { setError(data.error || 'Upload failed'); setUploading(false); return; }
-      if (preview) {
-        // Parsed, not started — the YouTube flow stops here and shows what
-        // was found so the user can choose, rather than starting right away.
+      if (data.previewId && onPreview) {
+        // Parsed, not started — the server found playlists to choose from (a
+        // YouTube Takeout, or a Spotify upload with several playlists), so stop
+        // here and show them rather than starting right away.
         onPreview({ previewId: data.previewId, playlists: data.playlists });
       } else {
         onJobStart({
@@ -376,7 +377,7 @@ export default function Import() {
   const { t } = useTranslation();
   const [tab, setTab] = useState('spotify');
   const [job, setJob] = useState(null);
-  const [preview, setPreview] = useState(null); // { previewId, playlists } — YouTube only, between upload and confirm
+  const [preview, setPreview] = useState(null); // { previewId, playlists, source: 'spotify'|'youtube' } — between upload and confirm
   const pollRef = useRef(null);
   const pollCountRef = useRef(0);
   const loadUserData = useUserDataStore((s) => s.load);
@@ -467,16 +468,26 @@ export default function Import() {
       {tab === 'export' && <ExportSection />}
 
       {/* Upload section — hidden while a job is running/done */}
-      {tab !== 'export' && !job && tab === 'spotify' && (
+      {tab !== 'export' && !job && tab === 'spotify' && preview?.source !== 'spotify' && (
         <UploadSection
-          accept=".zip,.csv"
-          mimeTypes={['application/zip', 'application/x-zip-compressed', 'text/csv', 'text/comma-separated-values', 'application/vnd.ms-excel', 'text/plain']}
+          accept=".zip,.csv,.json"
+          mimeTypes={['application/zip', 'application/x-zip-compressed', 'text/csv', 'text/comma-separated-values', 'application/vnd.ms-excel', 'application/json', 'text/json', 'text/plain']}
           endpoint="/api/import/spotify"
           hint={t('import.spotifyHint')}
           onJobStart={setJob}
+          onPreview={(p) => setPreview({ ...p, source: 'spotify' })}
           instructions={
             <>
               <p className="text-zinc-300 text-sm font-medium">{t('import.spotifyInstructions')}</p>
+              {/* Spotify's own export: everything, but emailed later */}
+              <p className="text-zinc-400 text-sm font-medium pt-1">{t('import.spotifyOfficialTitle')}</p>
+              <ol className="text-zinc-400 text-sm space-y-1 list-decimal list-inside">
+                <li>{t('import.spotifyOfficialStep1')}</li>
+                <li>{t('import.spotifyOfficialStep2')}</li>
+                <li>{t('import.spotifyOfficialStep3')}</li>
+              </ol>
+              {/* Exportify: instant */}
+              <p className="text-zinc-400 text-sm font-medium pt-2">{t('import.spotifyExportifyTitle')}</p>
               <ol className="text-zinc-400 text-sm space-y-1 list-decimal list-inside">
                 <li>{t('import.spotifyStep1')}</li>
                 <li>{t('import.spotifyStep2')}</li>
@@ -487,14 +498,22 @@ export default function Import() {
         />
       )}
 
-      {!job && !preview && tab === 'youtube' && (
+      {!job && tab === 'spotify' && preview?.source === 'spotify' && (
+        <PlaylistSelector
+          previewId={preview.previewId}
+          playlists={preview.playlists}
+          onCancel={() => setPreview(null)}
+          onConfirm={(j) => { setJob(j); setPreview(null); }}
+        />
+      )}
+
+      {!job && preview?.source !== 'youtube' && tab === 'youtube' && (
         <UploadSection
           accept=".zip,.csv,.json"
           mimeTypes={['application/zip', 'application/x-zip-compressed', 'text/csv', 'text/comma-separated-values', 'application/vnd.ms-excel', 'application/json', 'text/json', 'text/plain']}
           endpoint="/api/import/youtube"
           hint={t('import.youtubeHint')}
-          preview
-          onPreview={setPreview}
+          onPreview={(p) => setPreview({ ...p, source: 'youtube' })}
           instructions={
             <>
               <p className="text-zinc-300 text-sm font-medium">{t('import.youtubeInstructions')}</p>
@@ -511,7 +530,7 @@ export default function Import() {
         />
       )}
 
-      {!job && preview && tab === 'youtube' && (
+      {!job && preview?.source === 'youtube' && tab === 'youtube' && (
         <PlaylistSelector
           previewId={preview.previewId}
           playlists={preview.playlists}

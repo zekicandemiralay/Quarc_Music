@@ -572,6 +572,37 @@ else
   fail "GET /api/import/status → unexpected: ${IMP}"
 fi
 
+# Spotify's own data export (Playlist1.json from "Download your data"). With more
+# than one playlist the upload only returns the "choose playlists" list — nothing
+# is downloaded until /confirm, and an unconfirmed preview just expires — so this
+# is safe to run against a live server.
+SPOTIFY_JSON=$(mktemp)  # the upload is named Playlist1.json by curl below
+cat > "$SPOTIFY_JSON" <<'JSON'
+{"playlists":[
+ {"name":"test.sh one","items":[{"track":{"trackName":"Song A","artistName":"Artist","albumName":"Album","trackUri":"spotify:track:a"},"episode":null,"audiobook":null,"localTrack":null},
+                               {"track":null,"episode":{"episodeName":"A podcast"},"audiobook":null,"localTrack":null}]},
+ {"name":"test.sh two","items":[{"track":{"trackName":"Song B","artistName":"Artist","albumName":"Album","trackUri":"spotify:track:b"}},
+                               {"track":{"trackName":"Song C","artistName":"Artist","albumName":"Album","trackUri":"spotify:track:c"}}]}
+]}
+JSON
+SP_RESP=$(api -b "$COOKIE" -X POST -F "files=@${SPOTIFY_JSON};filename=Playlist1.json;type=application/json" "${BASE}/api/import/spotify")
+rm -f "$SPOTIFY_JSON"
+SP_OK=$(echo "$SP_RESP" | python3 -c "import sys,json; d=json.load(sys.stdin); p=[(x['name'],x['tracks']) for x in d.get('playlists',[])]; print('yes' if d.get('previewId') and p==[('test.sh one',1),('test.sh two',2)] else 'no')" 2>/dev/null || echo "no")
+if [ "$SP_OK" = "yes" ]; then
+  pass "POST /api/import/spotify (Spotify Playlist1.json) → both playlists offered to choose from, podcast skipped, nothing downloaded"
+elif echo "$SP_RESP" | grep -q "already running"; then
+  warn "POST /api/import/spotify → skipped, an import is running right now"
+else
+  fail "POST /api/import/spotify with a Spotify account-export JSON → unexpected: ${SP_RESP:0:160}"
+fi
+
+CONF_BAD=$(api -b "$COOKIE" -X POST -H "Content-Type: application/json" -d '{"previewId":"no-such-preview","selected":["x"]}' "${BASE}/api/import/confirm")
+if echo "$CONF_BAD" | grep -q "expired"; then
+  pass "POST /api/import/confirm → refuses an unknown selection"
+else
+  fail "POST /api/import/confirm → unexpected: ${CONF_BAD:0:120}"
+fi
+
 # ════════════════════════════════════════════════════════════
 hdr "Queue & Player (API layer)"
 # ════════════════════════════════════════════════════════════

@@ -111,23 +111,87 @@ function csvToPlaylist(filename, buffer) {
   return { playlistName, isLiked: isLikedSongsName(playlistName), tracks };
 }
 
-// Accepts: one ZIP, one CSV, or multiple CSVs
+// Spotify's own data export (Spotify account → Privacy → "Download your data"
+// → Account data), as opposed to Exportify's CSVs. Its playlists come as
+// Playlist1.json — a big library is split into Playlist1.json, Playlist2.json,
+// … — each holding every playlist in that part:
+//   { "playlists": [ { "name", "lastModifiedDate", "description", "numberOfFollowers",
+//       "items": [ { "track": { "trackName", "artistName", "albumName", "trackUri" } | null,
+//                    "episode", "audiobook", "localTrack", "addedDate" } ] } ] }
+// An item is a song only when it has a `track`; podcast episodes and audiobook
+// chapters are skipped. A `localTrack` (a file from the listener's own
+// computer) is still a song with a name, but all it carries is a
+// "spotify:local:<artist>:<album>:<title>:<seconds>" uri, so it's read from that.
+// The export ZIP holds plenty of other JSON (streaming history, account data,
+// …); anything without a `playlists` list isn't this format and is ignored.
+// There's no track length in this format, unlike Exportify's.
+function spotifyLocalTrack(localTrack) {
+  const m = /^spotify:local:([^:]*):([^:]*):([^:]*):(\d*)$/.exec(localTrack?.uri || '');
+  if (!m) return null;
+  const dec = (s) => { const v = s.replace(/\+/g, ' '); try { return decodeURIComponent(v).trim(); } catch { return v.trim(); } };
+  const secs = Number(m[4]);
+  return { name: dec(m[3]), artist: dec(m[1]), album: dec(m[2]), durationSecs: secs > 0 ? secs : null };
+}
+
+function spotifyAccountJsonToPlaylists(buffer) {
+  let text = buffer.toString('utf8');
+  if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1);
+  let data;
+  try { data = JSON.parse(text); } catch { return []; }
+  if (!data || !Array.isArray(data.playlists)) return [];
+  return data.playlists.map((pl) => {
+    const tracks = [];
+    const seen = new Set(); // the same song twice in one playlist is added once anyway
+    for (const item of Array.isArray(pl?.items) ? pl.items : []) {
+      const t = item?.track
+        ? { name: (item.track.trackName || '').trim(), artist: firstArtist(item.track.artistName), album: (item.track.albumName || '').trim(), durationSecs: null }
+        : item?.localTrack ? spotifyLocalTrack(item.localTrack) : null;
+      if (!t || !t.name) continue;
+      const key = item?.track?.trackUri || `${t.artist}\u0000${t.name}`.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      tracks.push(t);
+    }
+    const playlistName = (typeof pl?.name === 'string' && pl.name.trim()) || 'Imported Playlist';
+    return { playlistName, isLiked: isLikedSongsName(playlistName), tracks };
+  });
+}
+
+// Spotify lets two playlists share a name. The import finds a user's playlists
+// by name, so they'd be merged into one, and the "choose playlists" list
+// couldn't tell them apart — give the later ones " (2)", " (3)", ….
+function uniquePlaylistNames(playlists) {
+  const used = new Set();
+  for (const p of playlists) {
+    let name = p.playlistName;
+    for (let k = 2; used.has(name); k++) name = `${p.playlistName} (${k})`;
+    p.playlistName = name;
+    used.add(name);
+  }
+  return playlists;
+}
+
+// Accepts: Exportify CSVs (one, several, or a ZIP of them) and Spotify's own
+// account-data export (Playlist1.json, Playlist2.json, …, or the whole ZIP).
 function parseUploadedFiles(files) {
   const playlists = [];
+  const addFile = (name, getData) => {
+    const lower = name.toLowerCase();
+    if (lower.endsWith('.csv')) playlists.push(csvToPlaylist(name, getData()));
+    else if (lower.endsWith('.json')) playlists.push(...spotifyAccountJsonToPlaylists(getData()));
+  };
   for (const file of files) {
     const name = file.originalname;
     if (name.toLowerCase().endsWith('.zip')) {
       const zip = new AdmZip(file.buffer);
       for (const entry of zip.getEntries()) {
-        if (!entry.isDirectory && entry.name.toLowerCase().endsWith('.csv')) {
-          playlists.push(csvToPlaylist(entry.name, entry.getData()));
-        }
+        if (!entry.isDirectory) addFile(entry.name, () => entry.getData());
       }
-    } else if (name.toLowerCase().endsWith('.csv')) {
-      playlists.push(csvToPlaylist(name, file.buffer));
+    } else {
+      addFile(name, () => file.buffer);
     }
   }
-  return playlists.filter(p => p.tracks.length > 0);
+  return uniquePlaylistNames(playlists.filter(p => p.tracks.length > 0));
 }
 
 const UPSERT_SQL = `
@@ -483,8 +547,8 @@ router.post('/spotify', upload.array('files', 50), async (req, res) => {
   const files = req.files;
   if (!files || files.length === 0) return res.status(400).json({ error: 'No files uploaded' });
 
-  const invalid = files.find(f => !f.originalname.toLowerCase().match(/\.(zip|csv)$/));
-  if (invalid) return res.status(400).json({ error: 'Only .zip and .csv files are accepted' });
+  const invalid = files.find(f => !f.originalname.toLowerCase().match(/\.(zip|csv|json)$/));
+  if (invalid) return res.status(400).json({ error: 'Only .zip, .csv and .json files are accepted' });
 
   const existing = importJobs.get(req.user.id);
   if (existing && existing.status === 'running') {
@@ -508,8 +572,25 @@ router.post('/spotify', upload.array('files', 50), async (req, res) => {
     return res.status(400).json({ error: 'No tracks found in the uploaded files' });
   }
 
+  // One playlist (a single Exportify CSV, say): nothing to choose, start right
+  // away, as before. Several — an Exportify ZIP, or Spotify's own export, which
+  // holds every playlist the account has — go through the same "choose
+  // playlists" step as a YouTube Takeout.
+  if (playlists.length > 1) return res.json(createPreview(req.user.id, playlists));
   res.json(startImportJob(req.user.id, playlists));
 });
+
+// Parsed playlists waiting for the user to choose (see importPreviews).
+function createPreview(userId, playlists) {
+  sweepStalePreviews();
+  const previewId = uuidv4();
+  importPreviews.set(previewId, { userId, playlists, createdAt: Date.now() });
+  return {
+    ok: true,
+    previewId,
+    playlists: playlists.map(p => ({ name: p.playlistName, tracks: p.tracks.length, isLiked: p.isLiked })),
+  };
+}
 
 // Parse only — does NOT start downloading. A Takeout export is commonly
 // dozens of playlists with no relation to music (workout routines,
@@ -541,15 +622,7 @@ router.post('/youtube', upload.array('files', 50), async (req, res) => {
     return res.status(400).json({ error: 'No tracks found — make sure this is a Google Takeout YouTube export' });
   }
 
-  sweepStalePreviews();
-  const previewId = uuidv4();
-  importPreviews.set(previewId, { userId: req.user.id, playlists, createdAt: Date.now() });
-
-  res.json({
-    ok: true,
-    previewId,
-    playlists: playlists.map(p => ({ name: p.playlistName, tracks: p.tracks.length, isLiked: p.isLiked })),
-  });
+  res.json(createPreview(req.user.id, playlists));
 });
 
 // Starts the job for whichever playlists were selected out of a prior
@@ -557,7 +630,10 @@ router.post('/youtube', upload.array('files', 50), async (req, res) => {
 // since re-confirming the same preview twice would otherwise double-queue
 // a user's own selection if, say, a slow network made them press the button
 // again.
-router.post('/youtube/confirm', (req, res) => {
+// For a preview from either source (YouTube Takeout, or a multi-playlist
+// Spotify upload). /youtube/confirm is the same thing under its old name, for
+// app versions from before Spotify had a choose step.
+function confirmPreview(req, res) {
   const { previewId, selected } = req.body;
   const preview = importPreviews.get(previewId);
   importPreviews.delete(previewId);
@@ -580,7 +656,9 @@ router.post('/youtube/confirm', (req, res) => {
   }
 
   res.json(startImportJob(req.user.id, playlists));
-});
+}
+router.post('/confirm', confirmPreview);
+router.post('/youtube/confirm', confirmPreview);
 
 router.post('/pause', (req, res) => {
   const job = importJobs.get(req.user.id);
