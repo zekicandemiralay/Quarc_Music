@@ -309,6 +309,7 @@
     "importAnother": "Başka bir dosya içe aktar",
     "retrying": "Başarısız parçalar tekrar deneniyor…",
     "retryFailed": "Başarısız olanları tekrar dene",
+    "youtubeBlocked": "YouTube şu anda indirmeleri engelliyor, içe aktarma bekliyor. YouTube izin verir vermez kendiliğinden devam eder; bu sırada hiçbir şarkı başarısız sayılmaz.",
     "retryNote": "Bu sefer inen parçalar çalma listesindeki yerlerine geri konur.",
     "spotifyHint": "Spotify'ın veri ZIP'i, Playlist1.json veya YourLibrary.json, ya da Exportify ZIP / CSV dosyaları — tıklayarak seçin",
     "youtubeHint": "Google Takeout ZIP (veya ayrı çalma listesi CSV dosyaları) — tıklayarak seçin",

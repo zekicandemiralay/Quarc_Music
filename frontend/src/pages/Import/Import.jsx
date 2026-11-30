@@ -633,6 +633,14 @@ export default function Import() {
             </p>
           )}
 
+          {/* YouTube refusing the server: the import waits it out by itself */}
+          {job.status === 'running' && job.blockedSince && (
+            <p className="flex items-start gap-2 text-amber-400 text-sm">
+              <AlertCircle size={15} className="shrink-0 mt-0.5" />
+              <span>{t('import.youtubeBlocked')}</span>
+            </p>
+          )}
+
           {job.playlists?.length > 0 && (
             <div className="space-y-1.5">
               <p className="text-zinc-500 text-xs uppercase tracking-wider font-semibold">{t('import.playlists')}</p>

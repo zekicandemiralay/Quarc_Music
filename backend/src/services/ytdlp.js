@@ -678,4 +678,42 @@ async function downloadAudioWithRetry(videoId, outputDir, onProgress, maxAttempt
   throw lastErr;
 }
 
-module.exports = { searchYoutube, downloadAudio, downloadBySearch, searchAndDownload, findCandidates, withTimeout, downloadAudioWithRetry };
+// YouTube refusing this server's (VPN exit's) address, as opposed to one video
+// being unavailable: the bot check, or rate limiting. Deliberately NOT every
+// "Sign in to confirm …": "Sign in to confirm your age" is about the video
+// (age-restricted), and waiting would never fix it.
+const YOUTUBE_BLOCK = /not a bot|HTTP Error 429|Too Many Requests/i;
+const isYoutubeBlock = (err) => YOUTUBE_BLOCK.test(err?.message || '');
+
+// Can this server get videos from YouTube right now? Asks for an ordinary
+// video's details exactly as a download does (same VPN, PO token and JS
+// runtime) but downloads nothing — the bot check happens at that step. Same
+// video as check.sh and autoheal.sh test with (not a viral one: those are
+// served from caches that skip the bot check). Resolves 'ok', 'blocked' (the
+// bot check / rate limit), or 'error' (anything else — e.g. the VPN is
+// reconnecting). Never rejects.
+const CANARY_VIDEO = 'zMaNfqfsMtE';
+function checkYoutubeAccess(timeoutMs = 60000) {
+  return new Promise((resolve) => {
+    let out = '';
+    let settled = false;
+    const done = (result) => { if (!settled) { settled = true; clearTimeout(timer); resolve(result); } };
+    let proc;
+    try {
+      proc = spawn('yt-dlp', [
+        `https://www.youtube.com/watch?v=${CANARY_VIDEO}`,
+        '--simulate', '-f', 'ba/b', '--no-playlist', '--no-warnings',
+        ...PROXY_ARGS, ...JS_ARGS, ...POT_ARGS, ...SOCKET_TIMEOUT_ARGS,
+      ]);
+    } catch {
+      return resolve('error');
+    }
+    const timer = setTimeout(() => { proc.kill('SIGKILL'); done('error'); }, timeoutMs);
+    proc.stdout.on('data', (c) => { out += c.toString(); });
+    proc.stderr.on('data', (c) => { out += c.toString(); });
+    proc.on('error', () => done('error'));
+    proc.on('close', (code) => done(code === 0 ? 'ok' : YOUTUBE_BLOCK.test(out) ? 'blocked' : 'error'));
+  });
+}
+
+module.exports = { searchYoutube, downloadAudio, downloadBySearch, searchAndDownload, findCandidates, withTimeout, downloadAudioWithRetry, isYoutubeBlock, checkYoutubeAccess };

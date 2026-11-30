@@ -459,17 +459,24 @@ else
 fi
 
 # Confirm traffic actually exits through the VPN by comparing the host's real IP
-# with the IP seen when making a request through gluetun:8888
-HOST_IP=$(curl -s --max-time 5 http://api.ipify.org 2>/dev/null | tr -d '\r\n' || echo "")
+# with the IP seen when making a request through gluetun:8888.
+# HTTPS on purpose: over plain HTTP, gluetun's proxy adds an X-Forwarded-For
+# header with the backend's own Docker address, and ipify reports THAT — so
+# "VPN exit" showed 172.19.0.x and this check passed without saying anything
+# about the real exit. Through HTTPS the proxy only tunnels, and ipify sees
+# the VPN's actual public address. Anything that isn't a public address is
+# treated as "couldn't tell", never as proof.
+HOST_IP=$(curl -s --max-time 5 https://api.ipify.org 2>/dev/null | tr -d '\r\n' || echo "")
 VPN_IP=$(dexec backend python3 -c "
 import urllib.request
 p = urllib.request.ProxyHandler({'http':'http://gluetun:8888','https':'http://gluetun:8888'})
 o = urllib.request.build_opener(p)
 try:
-  print(o.open('http://api.ipify.org', timeout=8).read().decode().strip())
+  print(o.open('https://api.ipify.org', timeout=8).read().decode().strip())
 except:
   pass
 " 2>/dev/null | tr -d '\r\n' || echo "")
+case "$VPN_IP" in 10.*|172.1[6-9].*|172.2[0-9].*|172.3[01].*|192.168.*|127.*) VPN_IP="" ;; esac
 
 if [ -z "$HOST_IP" ] || [ -z "$VPN_IP" ]; then
   warn "Could not verify VPN IP routing (IP check timed out or failed)"

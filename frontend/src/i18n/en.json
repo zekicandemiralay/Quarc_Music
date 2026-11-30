@@ -309,6 +309,7 @@
     "importAnother": "Import another file",
     "retrying": "Trying failed tracks again…",
     "retryFailed": "Try failed ones again",
+    "youtubeBlocked": "YouTube is blocking downloads right now, so the import is waiting. It carries on by itself as soon as YouTube lets it; no songs are marked as failed meanwhile.",
     "retryNote": "Tracks that download this time go back to their place in the playlist.",
     "spotifyHint": "Spotify's data ZIP, Playlist1.json or YourLibrary.json, or Exportify's ZIP / CSV files — click to browse",
     "youtubeHint": "Google Takeout ZIP (or individual playlist CSV files) — click to browse",

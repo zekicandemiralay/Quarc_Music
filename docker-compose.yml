@@ -75,6 +75,8 @@ services:
       - CORS_ALLOW_ALL=${CORS_ALLOW_ALL:-0}
       - CORS_EXTRA_ORIGINS=${CORS_EXTRA_ORIGINS:-}
       - COVER_CACHE_MB=${COVER_CACHE_MB:-192}
+      # Songs an import works on at once (1 = one at a time) — see .env.example.
+      - IMPORT_CONCURRENCY=${IMPORT_CONCURRENCY:-3}
     # Node rather than curl/wget — the image has node by definition, and busybox
     # wget's exit codes are less precise about what actually failed.
     healthcheck:

@@ -5,7 +5,7 @@ const AdmZip = require('adm-zip');
 const path = require('path');
 const { v4: uuidv4 } = require('uuid');
 const { requireAuth } = require('../middleware/auth');
-const { findCandidates, downloadAudio, downloadAudioWithRetry, withTimeout } = require('../services/ytdlp');
+const { findCandidates, downloadAudio, downloadAudioWithRetry, isYoutubeBlock, checkYoutubeAccess } = require('../services/ytdlp');
 const { scanFile } = require('../services/scanner');
 const { analyzeLoudness, applyGain } = require('../services/loudness');
 const { startLyricsLookup, attachLyrics } = require('../services/lyrics');
@@ -305,6 +305,102 @@ async function processDownload(db, filepath, videoId) {
   return song;
 }
 
+// ── When YouTube blocks the server ─────────────────────────────────────────
+// "Sign in to confirm you're not a bot" usually means YouTube is refusing the
+// VPN's exit address, not that one video is broken. Treating it like a broken
+// video used to mark song after song as failed for as long as the block
+// lasted — and to try other, worse-matching videos for each, so a request that
+// slipped through could put a wrong song in the playlist.
+//
+// Now a refusal is checked against a known-good video (checkYoutubeAccess):
+//  - refused too: the address is blocked. The gate closes — no download starts,
+//    nothing is marked failed, no other video is tried — and the check runs
+//    again every couple of minutes. Once it passes (autoheal.sh moved the VPN,
+//    or the block lifted), the gate opens and every waiting download retries
+//    the SAME video. The page shows that it's waiting (job.blockedSince).
+//  - passes: it really is just that video, so the import moves on to the
+//    next one at once, as before.
+// Pause and Cancel work while waiting.
+const blockRetryMs = () => Number(process.env.IMPORT_BLOCK_RETRY_MS) || 2 * 60 * 1000;
+
+function createBlockGate(job) {
+  let closed = false;
+  let waiters = [];   // resolve() of every download waiting for the gate to open
+  let checking = null; // the access check in progress, shared by every refusal that arrives meanwhile
+  let timer = null;
+  let stopped = false;
+
+  const check = () => {
+    if (!checking) checking = checkYoutubeAccess().finally(() => { checking = null; });
+    return checking;
+  };
+  const open = () => {
+    closed = false;
+    job.blockedSince = null;
+    const w = waiters; waiters = [];
+    w.forEach((resolve) => resolve());
+  };
+  const scheduleCheck = () => {
+    if (stopped) return;
+    timer = setTimeout(async () => {
+      if (stopped) return;
+      if ((await check()) === 'ok') {
+        console.log('[import] YouTube is letting downloads through again — carrying on');
+        open();
+      } else {
+        scheduleCheck();
+      }
+    }, blockRetryMs());
+  };
+
+  return {
+    // Resolves at once while open; otherwise when it opens. Rejects if the
+    // import is cancelled meanwhile.
+    whenOpen(signal) {
+      if (!closed) return Promise.resolve();
+      return new Promise((resolve, reject) => {
+        const onAbort = () => reject(cancelledError());
+        if (signal?.aborted) return onAbort();
+        signal?.addEventListener('abort', onAbort, { once: true });
+        waiters.push(() => { signal?.removeEventListener('abort', onAbort); resolve(); });
+      });
+    },
+    // A download got the bot check / rate limit. true = the address is blocked
+    // (wait and retry the same video); false = only this video is refused.
+    async refused() {
+      if (closed) return true;
+      const access = await check();
+      if (access === 'ok') return false;
+      if (!closed) {
+        closed = true;
+        job.blockedSince = new Date().toISOString();
+        console.log(`[import] YouTube is blocking downloads (${access}) — waiting, checking again every ${Math.round(blockRetryMs() / 1000)}s`);
+        scheduleCheck();
+      }
+      return true;
+    },
+    stop() {
+      stopped = true;
+      clearTimeout(timer);
+      job.blockedSince = null;
+    },
+  };
+}
+
+// One download attempt, retried for as long as YouTube is blocking the server
+// (see createBlockGate). Any other failure is thrown straight back.
+async function throughBlocks(ctx, attempt) {
+  for (;;) {
+    await ctx.gate.whenOpen(ctx.signal);
+    try {
+      return await attempt();
+    } catch (err) {
+      if (err.cancelled || !isYoutubeBlock(err)) throw err;
+      if (!(await ctx.gate.refused())) throw err;
+    }
+  }
+}
+
 // Downloads and processes one video — once, however many tracks of the import
 // want it at the same moment (the same song in a playlist and in Liked Songs,
 // or two Spotify tracks whose searches land on the same video). Two parallel
@@ -330,7 +426,7 @@ async function searchAndFetch(ctx, track) {
     const have = findSongForVideo(ctx.db, candidate.id);
     if (have) return have;
     try {
-      return await fetchVideo(ctx, candidate.id, () => downloadAudio(candidate.id, MUSIC_DIR(), () => {}, ctx.signal));
+      return await fetchVideo(ctx, candidate.id, () => throughBlocks(ctx, () => downloadAudio(candidate.id, MUSIC_DIR(), () => {}, ctx.signal)));
     } catch (err) {
       if (err.cancelled) throw err;
       lastErr = err;
@@ -342,17 +438,20 @@ async function searchAndFetch(ctx, track) {
 
 // The song for a track that isn't in the library yet. ctx.signal (the job's
 // AbortController, which /cancel reaches) stops every download in flight, on
-// both paths, and a cancel is never retried.
+// both paths, and a cancel is never retried. No overall time limit: waiting out
+// a YouTube block can rightly take a while, and every step is bounded on its
+// own (a search gives up after 18s, a download on a stall or its hard limit —
+// see services/ytdlp.js).
 async function downloadWithRetry(ctx, track, maxAttempts = 3) {
   if (track.videoId) {
-    return fetchVideo(ctx, track.videoId, () => downloadAudioWithRetry(track.videoId, MUSIC_DIR(), () => {}, maxAttempts, ctx.signal));
+    return fetchVideo(ctx, track.videoId, () => throughBlocks(ctx, () => downloadAudioWithRetry(track.videoId, MUSIC_DIR(), () => {}, maxAttempts, ctx.signal)));
   }
 
   let lastErr;
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     if (ctx.signal.aborted) throw cancelledError();
     try {
-      return await withTimeout(searchAndFetch(ctx, track), 5 * 60 * 1000, 'Download timed out after 5 minutes');
+      return await searchAndFetch(ctx, track);
     } catch (err) {
       if (err.cancelled) throw err;
       lastErr = err;
@@ -606,7 +705,7 @@ async function runImport(userId, playlists, startPli = 0, startTi = 0) {
   // flight at once.
   const controller = new AbortController();
   jobAbortControllers.set(userId, controller);
-  const ctx = { db, lib, signal: controller.signal, byTrack: new Map(), byVideo: new Map() };
+  const ctx = { db, lib, signal: controller.signal, byTrack: new Map(), byVideo: new Map(), gate: createBlockGate(job) };
   const width = importConcurrency();
   const outcomes = new Map(); // queue index -> Promise<{ song } | { error }> (never rejects)
   let started = 0;
@@ -710,7 +809,8 @@ async function runImport(userId, playlists, startPli = 0, startTi = 0) {
     if (job.done % 5 === 0) persistImportState(userId, job, playlists, pli, ti + 1);
   }
 
-  if (job.control === 'cancel_requested') controller.abort(); // anything still running from the window
+  if (job.control === 'cancel_requested') controller.abort(); // anything still running (or waiting out a block) from the window
+  ctx.gate.stop();
   jobAbortControllers.delete(userId);
   job.status = job.control === 'cancel_requested' ? 'cancelled' : 'done';
   job.currentTrack = null;
