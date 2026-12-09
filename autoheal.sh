@@ -42,8 +42,21 @@
 
 cd "$(dirname "$0")" || exit 1
 
-COOLDOWN_SECONDS=1800   # don't act more than once per 30 min
+COOLDOWN_SECONDS=1800   # YouTube blocking an exit: don't act more than once per 30 min
+# The tunnel itself being down is a different thing: nothing works at all, and
+# waiting the full 30 min after a rotation that led nowhere turned a wrong
+# country name into a 35-minute outage. A tunnel that is down is retried much
+# sooner (cron runs every 5 min, so in practice: 10 min).
+TUNNEL_COOLDOWN_SECONDS=600
 STATE_FILE=".autoheal_last_restart"
+# A country the tunnel never came up on after a rotation (a name gluetun
+# doesn't know, no servers for the plan, ...) is skipped for a week instead of
+# being walked into again on every lap through the list. Lines: "<epoch> <country>".
+BAD_COUNTRIES_FILE=".autoheal_bad_countries"
+BAD_COUNTRY_SECONDS=604800
+# "<epoch> <country>" of the last rotation — to tell, when the tunnel is down,
+# whether it is down because of the country we just moved to.
+LAST_ROTATION_FILE=".autoheal_last_rotation"
 ENV_FILE=".env"
 # Must be countries the current VPN plan can actually reach. On the FREE
 # tier that was 10 countries total, of which only 4 were worth rotating
@@ -56,13 +69,13 @@ ENV_FILE=".env"
 # and there's no reason to route through another continent. US and UK are
 # still deliberately absent — they're the most heavily VPN-abused exit
 # pools and the likeliest to be blocklisted in the first place.
-# (Czechia was in this list once. gluetun's own country table spells it "Czech
-# Republic", so a rotation into "Czechia" left gluetun with no matching server
-# and it sat in a restart loop — VPN down, nothing could download or search —
-# until the next rotation 30 minutes later. Not worth the risk: the pool is
-# plenty wide without it. Every name here must be spelled exactly as gluetun
-# lists it: docker run --rm qmcgaw/gluetun format-servers -protonvpn)
-COUNTRIES=(Switzerland Norway Poland Romania Germany Austria Sweden Spain Finland)
+# Every name must be spelled exactly as gluetun lists it — check with:
+#   docker run --rm qmcgaw/gluetun format-servers -protonvpn
+# "Czechia" was in here once and is NOT a name gluetun has (its own table says
+# "Czech Republic"): rotating into it left the tunnel down for 35 minutes
+# (2026-12-09). A name that turns out wrong again can't repeat that: see
+# BAD_COUNTRIES_FILE above.
+COUNTRIES=(Switzerland Norway Poland Romania Germany Austria Sweden "Czech Republic" Spain Finland)
 ts() { date '+%Y-%m-%d %H:%M:%S'; }
 
 PROJECT=$(basename "$(pwd)" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9_-]/_/g')
@@ -97,34 +110,74 @@ if [ $(( $(date +%s) - UPDATE_LAST )) -ge 86400 ]; then
   echo "[$(ts)] Daily update: yt-dlp ${YTDLP_BEFORE:-?} → ${YTDLP_AFTER:-?}, PO-token plugin and server refreshed"
 fi
 
+# $1: the cooldown to apply (default: the 30-minute one)
 cooldown_ok() {
+  local limit="${1:-$COOLDOWN_SECONDS}"
   local last=0
   [ -f "$STATE_FILE" ] && last=$(cat "$STATE_FILE" 2>/dev/null)
   [ -z "$last" ] && last=0
   local elapsed=$(( $(date +%s) - last ))
-  if [ "$elapsed" -lt "$COOLDOWN_SECONDS" ]; then
-    echo "[$(ts)] Skipping recovery action — last one was ${elapsed}s ago (cooldown ${COOLDOWN_SECONDS}s)"
+  if [ "$elapsed" -lt "$limit" ]; then
+    echo "[$(ts)] Skipping recovery action — last one was ${elapsed}s ago (cooldown ${limit}s)"
     return 1
   fi
   return 0
 }
 mark_acted() { date +%s > "$STATE_FILE"; }
 
-rotate_country() {
-  local current next
-  current=$(grep '^VPN_COUNTRY=' "$ENV_FILE" 2>/dev/null | cut -d= -f2 | tr -d '[:space:]')
-  next=""
+# The country in .env. Only the ends are trimmed: a name can contain a space
+# ("Czech Republic"), and stripping every space made it unrecognisable here, so
+# a rotation from it restarted the list from the top.
+current_country() {
+  grep '^VPN_COUNTRY=' "$ENV_FILE" 2>/dev/null | head -1 | cut -d= -f2- | sed 's/^[[:space:]]*//;s/[[:space:]]*$//'
+}
+
+is_bad_country() {
+  [ -f "$BAD_COUNTRIES_FILE" ] || return 1
+  awk -v now="$(date +%s)" -v ttl="$BAD_COUNTRY_SECONDS" -v c="$1" \
+    '{ t = $1; $1 = ""; sub(/^ /, ""); if ($0 == c && now - t < ttl) found = 1 } END { exit found ? 0 : 1 }' "$BAD_COUNTRIES_FILE"
+}
+
+# The next country after $1 in the list that isn't marked bad. If every one is
+# marked, that is a provider-wide problem rather than one country's: ignore the
+# marks and just take the next.
+next_country() {
+  local current="$1" n=${#COUNTRIES[@]} start=0 i k cand
   for i in "${!COUNTRIES[@]}"; do
-    if [ "${COUNTRIES[$i]}" = "$current" ]; then
-      next="${COUNTRIES[$(( (i + 1) % ${#COUNTRIES[@]} ))]}"
-      break
+    [ "${COUNTRIES[$i]}" = "$current" ] && start=$(( i + 1 ))
+  done
+  for (( k = 0; k < n; k++ )); do
+    cand="${COUNTRIES[$(( (start + k) % n ))]}"
+    if [ "$cand" != "$current" ] && ! is_bad_country "$cand"; then
+      echo "$cand"
+      return
     fi
   done
-  [ -z "$next" ] && next="${COUNTRIES[0]}"
+  echo "${COUNTRIES[$(( start % n ))]}"
+}
+
+# Called when the tunnel is down. If it is down on the very country the last
+# rotation moved to (within 20 min), that country is the problem — remember it.
+note_failed_new_country() {
+  [ -f "$LAST_ROTATION_FILE" ] || return 0
+  local at country current
+  read -r at country < "$LAST_ROTATION_FILE"
+  current=$(current_country)
+  if [ -n "$country" ] && [ "$country" = "$current" ] && [ $(( $(date +%s) - ${at:-0} )) -lt 1200 ] && ! is_bad_country "$current"; then
+    echo "$(date +%s) ${current}" >> "$BAD_COUNTRIES_FILE"
+    echo "[$(ts)] The tunnel never came up on ${current} after switching to it — skipping it for 7 days"
+  fi
+}
+
+rotate_country() {
+  local current next
+  current=$(current_country)
+  next=$(next_country "$current")
   echo "[$(ts)] Rotating VPN_COUNTRY ${current:-unknown} → ${next}..."
   sed -i "s/^VPN_COUNTRY=.*/VPN_COUNTRY=${next}/" "$ENV_FILE"
   docker compose up -d gluetun
   mark_acted
+  echo "$(date +%s) ${next}" > "$LAST_ROTATION_FILE"
   echo "[$(ts)] gluetun restarted on ${next} — will re-verify next run"
 }
 
@@ -152,7 +205,8 @@ if [ "$HEALTH" = "unhealthy" ]; then
     exit 1
   fi
   echo "[$(ts)] FAIL — gluetun reports unhealthy (tunnel down)"
-  cooldown_ok && rotate_country
+  note_failed_new_country
+  cooldown_ok "$TUNNEL_COOLDOWN_SECONDS" && rotate_country
   exit 0
 fi
 
@@ -191,27 +245,49 @@ date +%s > "$DEEP_STATE_FILE"
 # process on a stall — a dead-but-still-accepting-connections proxy can hang
 # yt-dlp forever with no error otherwise, which used to mean this whole
 # script (and every cron cycle after it) could hang along with it.
-docker exec "$BACKEND_CID" sh -c '
-  rm -f /tmp/autoheal_test.mp3 /tmp/autoheal_err.log
-  timeout 75 yt-dlp --proxy http://gluetun:8888 --js-runtimes node \
-    --extractor-args "youtubepot-bgutilhttp:base_url=http://bgutil-provider:4416" \
-    --socket-timeout 30 \
-    -x --audio-format mp3 --no-warnings \
-    -o "/tmp/autoheal_test.%(ext)s" \
-    "https://www.youtube.com/watch?v=zMaNfqfsMtE" \
-    > /tmp/autoheal_err.log 2>&1
-'
-DL_OK=$(docker exec "$BACKEND_CID" sh -c 'test -s /tmp/autoheal_test.mp3 && echo yes || echo no' 2>/dev/null || echo no)
-docker exec "$BACKEND_CID" rm -f /tmp/autoheal_test.mp3 2>/dev/null
+#
+# Extra yt-dlp arguments (the way to ask) are passed through as "$@". Sets DL_OK,
+# and appends what yt-dlp said to ERR_LOG.
+ERR_LOG=""
+run_download_test() {
+  docker exec "$BACKEND_CID" sh -c '
+    rm -f /tmp/autoheal_test.mp3 /tmp/autoheal_err.log
+    timeout 75 yt-dlp --proxy http://gluetun:8888 --js-runtimes node \
+      --extractor-args "youtubepot-bgutilhttp:base_url=http://bgutil-provider:4416" \
+      "$@" \
+      --socket-timeout 30 \
+      -x --audio-format mp3 --no-warnings \
+      -o "/tmp/autoheal_test.%(ext)s" \
+      "https://www.youtube.com/watch?v=zMaNfqfsMtE" \
+      > /tmp/autoheal_err.log 2>&1
+  ' sh "$@"
+  DL_OK=$(docker exec "$BACKEND_CID" sh -c 'test -s /tmp/autoheal_test.mp3 && echo yes || echo no' 2>/dev/null || echo no)
+  ERR_LOG="${ERR_LOG}$(docker exec "$BACKEND_CID" cat /tmp/autoheal_err.log 2>/dev/null)
+"
+  docker exec "$BACKEND_CID" rm -f /tmp/autoheal_test.mp3 2>/dev/null
+}
+
+run_download_test
+if [ "$DL_OK" != "yes" ] && echo "$ERR_LOG" | grep -qiE "not a bot|429 Too Many Requests|try again later"; then
+  # The normal way was refused — but the backend then asks again as the
+  # mobile-web client with a PO token (services/ytdlp.js), so downloads may be
+  # working fine. Test that way too before declaring the exit unusable: a
+  # rotation costs a tunnel restart and a new exit that may be just as flagged.
+  echo "[$(ts)] Normal way refused by YouTube — trying the mobile-web (mweb) way the app falls back to..."
+  run_download_test --extractor-args "youtube:player_client=mweb"
+  if [ "$DL_OK" = "yes" ]; then
+    echo "[$(ts)] OK — mweb way works (normal way refused); no country switch needed"
+    exit 0
+  fi
+fi
 
 if [ "$DL_OK" = "yes" ]; then
   echo "[$(ts)] OK — download test passed"
   exit 0
 fi
 
-ERR_LOG=$(docker exec "$BACKEND_CID" cat /tmp/autoheal_err.log 2>/dev/null)
 echo "[$(ts)] FAIL — download test failed:"
-echo "$ERR_LOG" | tail -5
+echo "$ERR_LOG" | grep -v '^$' | tail -5
 
 cooldown_ok || exit 1
 
@@ -224,7 +300,7 @@ cooldown_ok || exit 1
 # plan with more/less-congested IPs). Both need the same fix — a different
 # exit IP — so both trigger rotation; only a truly generic/transient error
 # (timeout, connection reset) falls back to a same-country restart.
-if echo "$ERR_LOG" | grep -qiE "sign in to confirm|429 Too Many Requests|LOGIN_REQUIRED|HTTP Error 403|unable to download video data"; then
+if echo "$ERR_LOG" | grep -qiE "sign in to confirm|429 Too Many Requests|try again later|LOGIN_REQUIRED|HTTP Error 403|unable to download video data"; then
   rotate_country
 else
   restart_same_country
