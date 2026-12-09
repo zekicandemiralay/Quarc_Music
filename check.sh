@@ -523,7 +523,14 @@ if [ -n "${LASTFM_API_KEY:-}" ]; then
     ok "Last.fm API key valid — similar tracks returned"
   else
     FM_ERR=$(echo "$FM_RESP" | grep -oP '"message":"\K[^"]+' || echo "unexpected response")
-    fail "Last.fm API error: ${FM_ERR}"
+    if echo "$FM_ERR" | grep -qi "pro required\|Pro subscription"; then
+      # Last.fm now wants a paid Pro subscription on the key's owner for this
+      # method. Only the optional Last.fm fallback for radio uses it (off by
+      # default; radio's own source is YouTube Music), so nothing is broken.
+      warn "Last.fm now requires a Pro subscription for track.getSimilar — only the optional radio fallback (RADIO_LASTFM_FALLBACK) is affected; radio itself uses YouTube Music"
+    else
+      fail "Last.fm API error: ${FM_ERR}"
+    fi
   fi
 
   # 3. Test the /api/radio/suggestions endpoint through the app

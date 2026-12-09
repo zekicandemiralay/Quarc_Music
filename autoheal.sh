@@ -56,7 +56,13 @@ ENV_FILE=".env"
 # and there's no reason to route through another continent. US and UK are
 # still deliberately absent — they're the most heavily VPN-abused exit
 # pools and the likeliest to be blocklisted in the first place.
-COUNTRIES=(Switzerland Norway Poland Romania Germany Austria Sweden Czechia Spain Finland)
+# (Czechia was in this list once. gluetun's own country table spells it "Czech
+# Republic", so a rotation into "Czechia" left gluetun with no matching server
+# and it sat in a restart loop — VPN down, nothing could download or search —
+# until the next rotation 30 minutes later. Not worth the risk: the pool is
+# plenty wide without it. Every name here must be spelled exactly as gluetun
+# lists it: docker run --rm qmcgaw/gluetun format-servers -protonvpn)
+COUNTRIES=(Switzerland Norway Poland Romania Germany Austria Sweden Spain Finland)
 ts() { date '+%Y-%m-%d %H:%M:%S'; }
 
 PROJECT=$(basename "$(pwd)" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9_-]/_/g')
