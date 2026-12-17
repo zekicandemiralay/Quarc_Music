@@ -6,6 +6,8 @@
 #    bash dedupe.sh --dry-run  — show what would be removed, do nothing
 #    bash dedupe.sh --fix      — remove without prompting
 # ============================================================
+set -euo pipefail
+export PYTHONIOENCODING=utf-8 # titles are not all ASCII
 
 DRY_RUN=false
 AUTO_FIX=false
@@ -17,9 +19,19 @@ for arg in "$@"; do
 done
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'
-CYAN='\033[0;36m'; BOLD='\033[1m'; NC='\033[0m'
+CYAN='\033[0;36m'; BOLD='\033[1m'; DIM='\033[2m'; NC='\033[0m'
 
-cid()   { docker ps -q --filter "label=com.docker.compose.service=$1" | head -1; }
+# This project's containers only — a sibling Quarc app on the same host also has
+# a "backend", and this script deletes files through it.
+SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
+PROJECT=${COMPOSE_PROJECT_NAME:-$(basename "$SCRIPT_DIR" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9_-]//g')}
+cid() { docker ps -q \
+  --filter "label=com.docker.compose.project=${PROJECT}" \
+  --filter "label=com.docker.compose.service=$1" | head -1; }
+
+# The duplicate list goes through a file: each step reads all of it from there.
+DUPES=$(mktemp)
+trap 'rm -f "$DUPES"' EXIT
 
 printf "\n${BOLD}Quarc Music — Duplicate Cleaner${NC}  $(date '+%Y-%m-%d %H:%M:%S')\n\n"
 
@@ -37,7 +49,7 @@ fi
 # ── Step 1: detect duplicates ──────────────────────────────────────────────
 printf "  Scanning library for duplicates...\n\n"
 
-DUPE_JSON=$(docker exec -i "$BACKEND" node -e "
+if ! docker exec "$BACKEND" node -e "
 const { getDb } = require('./src/db');
 const fs = require('fs');
 const db = getDb();
@@ -78,25 +90,30 @@ const dupes = Object.values(groups)
   });
 
 console.log(JSON.stringify(dupes));
-" 2>/dev/null || echo "[]")
+" > "$DUPES"; then
+  printf "  ${RED}✗ Could not scan the library (error above)${NC}\n\n"
+  exit 1
+fi
 
-if [ -z "$DUPE_JSON" ] || [ "$DUPE_JSON" = "[]" ]; then
+if [ "$(cat "$DUPES")" = "[]" ]; then
   printf "  ${GREEN}✓ No duplicate songs found — library is clean!${NC}\n\n"
   exit 0
 fi
 
-DUPE_GROUPS=$(echo "$DUPE_JSON" | python3 -c \
-  "import sys,json; d=json.load(sys.stdin); print(len(d))" 2>/dev/null || echo "?")
-REMOVE_TOTAL=$(echo "$DUPE_JSON" | python3 -c \
-  "import sys,json; d=json.load(sys.stdin); print(sum(len(g['remove']) for g in d))" 2>/dev/null || echo "?")
+DUPE_GROUPS=$(python3 -c \
+  "import sys,json; d=json.load(sys.stdin); print(len(d))" < "$DUPES")
+REMOVE_TOTAL=$(python3 -c \
+  "import sys,json; d=json.load(sys.stdin); print(sum(len(g['remove']) for g in d))" < "$DUPES")
 
 printf "  ${YELLOW}⚠ ${DUPE_GROUPS} duplicate groups found — ${REMOVE_TOTAL} song(s) to remove${NC}\n\n"
 
 # ── Display each group ─────────────────────────────────────────────────────
-echo "$DUPE_JSON" | python3 - <<'PYEOF'
+# The script itself arrives on stdin here, so the list is passed as a file name.
+python3 - "$DUPES" <<'PYEOF'
 import sys, json
 
-dupes = json.load(sys.stdin)
+with open(sys.argv[1], encoding='utf-8') as f:
+    dupes = json.load(f)
 for i, g in enumerate(dupes, 1):
     k = g['keep']
     exists_mark = '✓' if k.get('_exists') else '✗'
@@ -122,7 +139,7 @@ if ! $AUTO_FIX; then
   printf "    • Remove their rows from the database\n"
   printf "    • Update playlists and liked songs to use the kept song\n\n"
   printf "  Proceed? [y/N] "
-  read -r CONFIRM
+  read -r CONFIRM || CONFIRM=""
   if [ "$CONFIRM" != "y" ] && [ "$CONFIRM" != "Y" ]; then
     printf "\n  Aborted — nothing was changed.\n\n"
     exit 0
@@ -133,7 +150,7 @@ fi
 # ── Step 2: execute cleanup (pass JSON via stdin) ──────────────────────────
 printf "  Removing duplicates...\n"
 
-RESULT=$(echo "$DUPE_JSON" | docker exec -i "$BACKEND" node -e "
+RESULT=$(docker exec -i "$BACKEND" node -e "
 const { getDb } = require('./src/db');
 const fs = require('fs');
 const db = getDb();
@@ -223,7 +240,7 @@ process.stdin.on('end', () => {
 
   console.log(JSON.stringify({ filesRemoved, dbRemoved, refsUpdated, errors }));
 });
-" 2>/dev/null || echo '{"error":"exec failed"}')
+" < "$DUPES" || echo '{"error":"exec failed"}')
 
 if echo "$RESULT" | grep -q '"error":"exec'; then
   printf "  ${RED}✗ Cleanup failed — exec error${NC}\n\n"

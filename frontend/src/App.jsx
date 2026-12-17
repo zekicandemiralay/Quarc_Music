@@ -34,6 +34,7 @@ export default function App() {
   const { user, loading, checkSession } = useAuthStore();
   const loadUserData = useUserDataStore((s) => s.load);
   const resetUserData = useUserDataStore((s) => s.reset);
+  const refreshUserData = useUserDataStore((s) => s.refresh);
   const initOffline = useOfflineStore((s) => s.init);
   const loadMixes = useMixStore((s) => s.loadMixes);
   const resetMixes = useMixStore((s) => s.reset);
@@ -59,6 +60,29 @@ export default function App() {
   useEffect(() => {
     if (user) { loadUserData(); loadMixes(); loadFeatured(); loadFriends(); resumeDownloads(); }
     else { resetUserData(); resetMixes(); resetFeatured(); resetFriends(); resetSharedPlaylists(); resetDownloads(); }
+  }, [user?.id]);
+
+  // A tab left open (or an app in the background) holds the likes and playlists
+  // it loaded back then, and the next like would save that over anything added
+  // since — by an import on the server, or from another device. Re-read them on
+  // coming back, and when the network returns.
+  useEffect(() => {
+    if (!user) return undefined;
+    let last = 0;
+    const refresh = () => {
+      // Returning to a tab fires both focus and visibilitychange.
+      if (document.visibilityState !== 'visible' || Date.now() - last < 5000) return;
+      last = Date.now();
+      refreshUserData();
+    };
+    document.addEventListener('visibilitychange', refresh);
+    window.addEventListener('focus', refresh);
+    window.addEventListener('online', refresh);
+    return () => {
+      document.removeEventListener('visibilitychange', refresh);
+      window.removeEventListener('focus', refresh);
+      window.removeEventListener('online', refresh);
+    };
   }, [user?.id]);
 
   // Play a shared song once the user is authenticated

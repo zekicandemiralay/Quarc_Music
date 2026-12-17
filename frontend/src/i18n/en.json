@@ -374,7 +374,10 @@
     "addedToQueue": "Added to queue",
     "linkCopied": "Link copied",
     "copyFailed": "Couldn't copy link",
-    "play": "Play"
+    "play": "Play",
+    "saveFailed": "Couldn't save your changes. They're kept on this device.",
+    "retry": "Retry",
+    "dismiss": "Dismiss"
   },
   "radio": {
     "searchPlaceholder": "Search stations…",
@@ -452,6 +455,7 @@
     "searchYourLibrary": "Search your library…",
     "noEligibleFriends": "All your friends are already in this playlist",
     "emptySharedPlaylist": "No songs yet — add one from your library",
-    "deletePlaylistConfirm": "Delete \"{{name}}\" for everyone in it? This can't be undone."
+    "deletePlaylistConfirm": "Delete \"{{name}}\" for everyone in it? This can't be undone.",
+    "removeSongConfirm": "Remove \"{{title}}\" from this playlist for everyone in it?"
   }
 }

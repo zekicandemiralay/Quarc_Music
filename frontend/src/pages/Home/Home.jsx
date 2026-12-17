@@ -29,8 +29,10 @@ function fmtTime(s) {
 }
 
 function SongCard({ song, queue, queueIndex, onPlay, onContextMenu }) {
-  const { currentSong, isPlaying } = usePlayerStore();
-  const active = currentSong?.id === song.id;
+  // Selecting these two booleans (not the whole store) keeps every card from
+  // re-rendering on each playback tick.
+  const active = usePlayerStore((s) => s.currentSong?.id === song.id);
+  const isPlaying = usePlayerStore((s) => s.isPlaying && s.currentSong?.id === song.id);
 
   return (
     <button
@@ -45,7 +47,7 @@ function SongCard({ song, queue, queueIndex, onPlay, onContextMenu }) {
           ? <img src={coverUrl(song.id)} alt="" loading="lazy" className="w-full h-full object-cover" />
           : <div className="w-full h-full flex items-center justify-center text-zinc-500"><Music size={14} /></div>}
         <div className={`absolute inset-0 bg-black/40 flex items-center justify-center transition-opacity ${
-          active && isPlaying ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'
+          isPlaying ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'
         }`}>
           <Play size={14} className="fill-current text-white ml-0.5" />
         </div>
@@ -128,11 +130,13 @@ function getRecentPlaylists(playlists) {
 
 export default function Home() {
   const { t, i18n } = useTranslation();
-  const { user } = useAuthStore();
-  const { playSong, shufflePlay, addToQueue } = usePlayerStore();
-  const { playlists: userPlaylists } = useUserDataStore();
-  const { mixes } = useMixStore();
-  const { playlists: featuredPlaylists } = useFeaturedStore();
+  const user = useAuthStore((s) => s.user);
+  const playSong = usePlayerStore((s) => s.playSong);
+  const shufflePlay = usePlayerStore((s) => s.shufflePlay);
+  const addToQueue = usePlayerStore((s) => s.addToQueue);
+  const userPlaylists = useUserDataStore((s) => s.playlists);
+  const mixes = useMixStore((s) => s.mixes);
+  const featuredPlaylists = useFeaturedStore((s) => s.playlists);
   const navigate = useNavigate();
   const { menu: ctxMenu, open: openCtxMenu, close: closeCtxMenu } = useContextMenu();
 

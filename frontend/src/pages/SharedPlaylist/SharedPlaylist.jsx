@@ -11,6 +11,12 @@ import useContextMenu from '../../hooks/useContextMenu';
 import SongContextMenu from '../../components/ContextMenu/SongContextMenu';
 import ArtistLink from '../../components/ArtistLink/ArtistLink';
 
+// The remove button only hides until hover where something can hover: on touch
+// there is no other way to reveal it (same check as in Library.jsx).
+const CAN_HOVER = typeof window !== 'undefined'
+  && typeof window.matchMedia === 'function'
+  && window.matchMedia('(hover: hover) and (pointer: fine)').matches;
+
 function fmt(s) {
   if (!s) return '--:--';
   return `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
@@ -111,14 +117,19 @@ export default function SharedPlaylist() {
   const { t } = useTranslation();
   const { playlistId } = useParams();
   const navigate = useNavigate();
-  const { user } = useAuthStore();
-  const { playSong, shufflePlay, currentSong, isPlaying, addToQueue } = usePlayerStore();
+  const user = useAuthStore((s) => s.user);
+  const playSong = usePlayerStore((s) => s.playSong);
+  const shufflePlay = usePlayerStore((s) => s.shufflePlay);
+  const addToQueue = usePlayerStore((s) => s.addToQueue);
+  const currentSongId = usePlayerStore((s) => s.currentSong?.id);
+  const isPlaying = usePlayerStore((s) => s.isPlaying);
   const { getDetail, removeSong, removeMember, deletePlaylist } = useSharedPlaylistsStore();
   const { menu: ctxMenu, open: openCtxMenu, close: closeCtxMenu } = useContextMenu();
   const [playlist, setPlaylist] = useState(null);
   const [showAddSong, setShowAddSong] = useState(false);
   const [showAddMember, setShowAddMember] = useState(false);
   const [deleteConfirm, setDeleteConfirm] = useState(false);
+  const [songToRemove, setSongToRemove] = useState(null);
 
   async function reload() {
     try { setPlaylist(await getDetail(playlistId)); } catch { navigate('/'); }
@@ -135,6 +146,12 @@ export default function SharedPlaylist() {
   async function handleDelete() {
     await deletePlaylist(playlistId);
     navigate('/');
+  }
+
+  function handleRemoveSong() {
+    const { id } = songToRemove;
+    setSongToRemove(null);
+    removeSong(playlistId, id).then(reload);
   }
 
   return (
@@ -217,7 +234,7 @@ export default function SharedPlaylist() {
       ) : (
         <div>
           {songs.map((song, i) => {
-            const active = currentSong?.id === song.id;
+            const active = currentSongId === song.id;
             return (
               <div
                 key={song.id}
@@ -239,8 +256,9 @@ export default function SharedPlaylist() {
                 </div>
                 <span className="text-zinc-500 text-xs shrink-0">{fmt(song.duration)}</span>
                 <button
-                  onClick={(e) => { e.stopPropagation(); removeSong(playlistId, song.id).then(reload); }}
-                  className="opacity-0 group-hover:opacity-100 p-1.5 text-zinc-600 hover:text-red-400 transition-colors shrink-0"
+                  onClick={(e) => { e.stopPropagation(); setSongToRemove(song); }}
+                  aria-label={t('library.remove')}
+                  className={`p-2 text-zinc-500 hover:text-red-400 transition-colors shrink-0 ${CAN_HOVER ? 'opacity-0 group-hover:opacity-100 focus-visible:opacity-100' : ''}`}
                 >
                   <X size={14} />
                 </button>
@@ -257,6 +275,18 @@ export default function SharedPlaylist() {
             <div className="flex gap-3 justify-end">
               <button onClick={() => setDeleteConfirm(false)} className="px-4 py-2 text-sm text-zinc-400 hover:text-white transition-colors">{t('common.cancel')}</button>
               <button onClick={handleDelete} className="px-4 py-2 text-sm bg-red-600 hover:bg-red-500 text-white rounded-lg transition-colors">{t('common.delete')}</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {songToRemove && (
+        <div className="fixed inset-0 bg-black/60 z-50 flex items-center justify-center p-4">
+          <div className="bg-zinc-800 rounded-2xl p-6 w-full max-w-sm space-y-4">
+            <p className="text-white">{t('friends.removeSongConfirm', { title: songToRemove.title })}</p>
+            <div className="flex gap-3 justify-end">
+              <button onClick={() => setSongToRemove(null)} className="px-4 py-2 text-sm text-zinc-400 hover:text-white transition-colors">{t('common.cancel')}</button>
+              <button onClick={handleRemoveSong} className="px-4 py-2 text-sm bg-red-600 hover:bg-red-500 text-white rounded-lg transition-colors">{t('library.remove')}</button>
             </div>
           </div>
         </div>

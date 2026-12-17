@@ -374,7 +374,10 @@
     "addedToQueue": "Sıraya eklendi",
     "linkCopied": "Bağlantı kopyalandı",
     "copyFailed": "Bağlantı kopyalanamadı",
-    "play": "Çal"
+    "play": "Çal",
+    "saveFailed": "Değişiklikleriniz kaydedilemedi. Bu cihazda saklanıyor.",
+    "retry": "Tekrar dene",
+    "dismiss": "Kapat"
   },
   "radio": {
     "searchPlaceholder": "İstasyon ara…",
@@ -452,6 +455,7 @@
     "searchYourLibrary": "Kütüphanenizde arayın…",
     "noEligibleFriends": "Arkadaşlarınızın hepsi bu listede zaten var",
     "emptySharedPlaylist": "Henüz şarkı yok — kütüphanenizden bir şarkı ekleyin",
-    "deletePlaylistConfirm": "\"{{name}}\" listesi, içindeki herkes için silinsin mi? Bu geri alınamaz."
+    "deletePlaylistConfirm": "\"{{name}}\" listesi, içindeki herkes için silinsin mi? Bu geri alınamaz.",
+    "removeSongConfirm": "\"{{title}}\" bu listeden, içindeki herkes için kaldırılsın mı?"
   }
 }

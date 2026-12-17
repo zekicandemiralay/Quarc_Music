@@ -2,6 +2,7 @@ const express = require('express');
 const router = express.Router();
 const fs = require('fs');
 const path = require('path');
+const { pipeline } = require('stream');
 const mm = require('music-metadata');
 const { getDb } = require('../db');
 const { SONG_LIST_COLUMNS } = require('../lib/songColumns');
@@ -138,6 +139,18 @@ function parseRange(rangeHeader, fileSize) {
   return { start, end };
 }
 
+// pipe() left the file open when the listener went away mid-song (every skip
+// and seek does), and a read error had nothing to catch it, which took the
+// whole process down. pipeline() closes both ends and reports here instead.
+function sendFile(res, filepath, options) {
+  pipeline(fs.createReadStream(filepath, options), res, (err) => {
+    // The client hanging up is normal, not an error worth a line in the log.
+    if (err && err.code !== 'ERR_STREAM_PREMATURE_CLOSE') {
+      console.error(`Streaming ${filepath} failed:`, err.message);
+    }
+  });
+}
+
 router.get('/:id/stream', (req, res) => {
   const song = getDb().prepare('SELECT * FROM songs WHERE id = ?').get(req.params.id);
   if (!song || !fs.existsSync(song.filepath)) {
@@ -163,14 +176,14 @@ router.get('/:id/stream', (req, res) => {
       'Content-Length': end - start + 1,
       'Content-Type': contentType,
     });
-    fs.createReadStream(song.filepath, { start, end }).pipe(res);
+    sendFile(res, song.filepath, { start, end });
   } else {
     res.writeHead(200, {
       'Content-Length': fileSize,
       'Accept-Ranges': 'bytes',
       'Content-Type': contentType,
     });
-    fs.createReadStream(song.filepath).pipe(res);
+    sendFile(res, song.filepath);
   }
 });
 

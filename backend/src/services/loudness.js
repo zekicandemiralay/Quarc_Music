@@ -28,6 +28,22 @@ const HEADROOM_DB = 1;
 // generation loss (lossy re-encode) for a change nobody would hear.
 const MIN_APPLY_DB = 0.2;
 
+// Per ffmpeg pass. Far longer than any song needs, even at low priority on a
+// busy server: it is there so a hung ffmpeg can't leave a download "processing"
+// for ever.
+const FFMPEG_TIMEOUT_MS = 10 * 60 * 1000;
+
+// SIGKILLs `proc` if it outlives the limit. Returns a function saying whether
+// it did, to be called once the process has closed.
+function limitRuntime(proc) {
+  let timedOut = false;
+  const timer = setTimeout(() => { timedOut = true; proc.kill('SIGKILL'); }, FFMPEG_TIMEOUT_MS);
+  proc.once('close', () => clearTimeout(timer));
+  return () => timedOut;
+}
+
+const timeoutError = () => new Error(`ffmpeg exceeded the ${FFMPEG_TIMEOUT_MS / 60000}-minute limit`);
+
 function runLoudnormMeasure(filepath) {
   return new Promise((resolve, reject) => {
     const proc = spawn('ffmpeg', [
@@ -44,10 +60,12 @@ function runLoudnormMeasure(filepath) {
     // starved concurrent song streaming badly enough that playback of
     // anything not already cached offline stopped working entirely.
     try { os.setPriority(proc.pid, os.constants.priority.PRIORITY_LOW); } catch {}
+    const timedOut = limitRuntime(proc);
     let stderr = '';
     proc.stderr.on('data', (c) => { stderr += c.toString(); });
     proc.on('error', reject);
     proc.on('close', () => {
+      if (timedOut()) return reject(timeoutError());
       // loudnorm writes its measurement as JSON to stderr (ffmpeg logs
       // everything there). Anchored on "input_i" specifically, rather than
       // just grabbing the first {...} block, so a stray brace anywhere else
@@ -123,11 +141,13 @@ async function applyGain(filepath, gainDb) {
       tmpPath,
     ]);
     try { os.setPriority(proc.pid, os.constants.priority.PRIORITY_LOW); } catch {}
+    const timedOut = limitRuntime(proc);
     let stderr = '';
     proc.stderr.on('data', (c) => { stderr += c.toString(); });
     proc.on('error', reject);
     proc.on('close', (code) => {
-      if (code === 0) resolve();
+      if (timedOut()) reject(timeoutError());
+      else if (code === 0) resolve();
       else reject(new Error(`ffmpeg gain apply exited ${code}: ${stderr.slice(-500)}`));
     });
   }).catch((err) => {

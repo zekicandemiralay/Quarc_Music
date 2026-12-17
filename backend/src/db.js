@@ -177,6 +177,8 @@ function initDb() {
     -- it is UNIQUE, so SQLite already maintains one.
     CREATE INDEX IF NOT EXISTS idx_downloads_video ON downloads(video_id, status);
     CREATE INDEX IF NOT EXISTS idx_downloads_user  ON downloads(user_id);
+    -- "Is this video already in the library?" is asked before downloading.
+    CREATE INDEX IF NOT EXISTS idx_songs_video ON songs(video_id);
   `);
 
   // Which library song a Spotify track (artist + title + album, as Spotify
@@ -318,4 +320,22 @@ function setSongVideoId(songId, videoId) {
   getDb().prepare('UPDATE songs SET video_id = ? WHERE id = ? AND video_id IS NULL').run(videoId, songId);
 }
 
-module.exports = { getDb, initDb, setSongVideoId };
+// Download jobs live in this process's memory; the rows are only their status.
+// Anything still unfinished when the server starts has nothing running behind
+// it, and left alone the app polls it forever. Kept out of initDb(), which the
+// maintenance scripts also call while the server is running.
+function failStaleDownloads() {
+  const result = getDb()
+    .prepare("UPDATE downloads SET status = 'error', error = ? WHERE status IN ('pending', 'downloading')")
+    .run('Interrupted by a server restart — please try again');
+  if (result.changes) console.log(`[db] marked ${result.changes} interrupted download(s) as failed`);
+}
+
+// Folds the write-ahead log back into the database file on the way out.
+function closeDb() {
+  if (!db) return;
+  db.close();
+  db = undefined;
+}
+
+module.exports = { getDb, initDb, setSongVideoId, failStaleDownloads, closeDb };

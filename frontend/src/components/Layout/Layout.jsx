@@ -2,6 +2,7 @@
 import DownloadNotice from '../DownloadNotice/DownloadNotice';
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { createPortal } from 'react-dom';
+import { useTranslation } from 'react-i18next';
 import { useNavigate, useLocation } from 'react-router-dom';
 import { Menu, WifiOff, ServerCrash, Download, Search, X, Music, Youtube, ListOrdered, RefreshCw } from 'lucide-react';
 import Sidebar from '../Sidebar/Sidebar';
@@ -34,8 +35,14 @@ function GlobalSearch() {
   const dropdownRef = useRef(null);
   const swipeRef = useRef({ startX: 0, startY: 0, song: null, el: null, isH: false, lastDx: 0 });
   const toastTimer = useRef(null);
-  const { playSong, addToQueue } = usePlayerStore();
-  const { librarySearchHistory, addSearchHistory, removeSearchHistoryItem, clearSearchHistory } = useUserDataStore();
+  // One selector per value: subscribing to a whole store re-rendered this on
+  // every playback tick.
+  const playSong = usePlayerStore((s) => s.playSong);
+  const addToQueue = usePlayerStore((s) => s.addToQueue);
+  const librarySearchHistory = useUserDataStore((s) => s.librarySearchHistory);
+  const addSearchHistory = useUserDataStore((s) => s.addSearchHistory);
+  const removeSearchHistoryItem = useUserDataStore((s) => s.removeSearchHistoryItem);
+  const clearSearchHistory = useUserDataStore((s) => s.clearSearchHistory);
   const navigate = useNavigate();
   const { menu: ctxMenu, open: openCtxMenu, close: closeCtxMenu } = useContextMenu();
 
@@ -363,6 +370,22 @@ function useUpdateCheck() {
   return { update: dismissed ? null : update, dismiss: () => setDismissed(true) };
 }
 
+// Shown while an edit (a like, a playlist change) exists only on this device.
+function SaveErrorToast() {
+  const { t } = useTranslation();
+  const saveError = useUserDataStore((s) => s.saveError);
+  const retrySaves = useUserDataStore((s) => s.retrySaves);
+  const dismiss = useUserDataStore((s) => s.dismissSaveError);
+  if (!saveError) return null;
+  return (
+    <div role="alert" className="fixed bottom-24 left-1/2 -translate-x-1/2 z-[500] w-max max-w-[92vw] flex items-center gap-3 bg-red-600 text-white text-xs font-medium px-4 py-2.5 rounded-2xl shadow-xl">
+      <span>{t('common.saveFailed')}</span>
+      <button onClick={retrySaves} className="shrink-0 underline underline-offset-2">{t('common.retry')}</button>
+      <button onClick={dismiss} aria-label={t('common.dismiss')} className="shrink-0 p-1"><X size={14} /></button>
+    </div>
+  );
+}
+
 export default function Layout({ children }) {
   const [sidebarOpen, setSidebarOpen] = useState(false);
   // Force phone-style (collapsible) sidebar/layout in the native Android app,
@@ -497,6 +520,7 @@ export default function Layout({ children }) {
       </div>
 
       <DownloadNotice />
+      <SaveErrorToast />
 
     </div>
   );

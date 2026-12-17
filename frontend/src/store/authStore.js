@@ -1,5 +1,6 @@
 ﻿import { create } from 'zustand';
 import { syncFromStore, watchStoreSession } from '../lib/storeSso';
+import useUserDataStore from './userDataStore';
 
 const LS_KEY = 'quarc_user';
 
@@ -42,7 +43,11 @@ const useAuthStore = create((set) => ({
   },
 
   logout: async () => {
+    // Anything not yet saved gets one last try while the cookie still works;
+    // then this account's likes and playlists leave the device with it.
+    await useUserDataStore.getState().flush(4000);
     await fetch('/api/auth/logout', { method: 'POST' }).catch(() => {});
+    useUserDataStore.getState().clearLocal();
     clearUser();
     set({ user: null });
   },

@@ -31,6 +31,12 @@ COOKIE=$(mktemp); trap 'rm -f "$COOKIE"' EXIT
 # Use a function so quoting is always correct
 api() { curl -sk --max-time "${CURL_TIMEOUT:-10}" "$@"; }
 
+# This project's containers only — a sibling Quarc app has a "backend" too.
+PROJECT=${COMPOSE_PROJECT_NAME:-$(basename "$(pwd)" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9_-]//g')}
+cid() { docker ps -q \
+  --filter "label=com.docker.compose.project=${PROJECT}" \
+  --filter "label=com.docker.compose.service=$1" 2>/dev/null | head -1; }
+
 printf "\n${BOLD}Quarc Music — Feature Regression Tests${NC}  $(date '+%Y-%m-%d %H:%M:%S')\n"
 info "Target: ${BASE}"
 
@@ -125,8 +131,7 @@ if [ "${SONG_COUNT:-0}" != "0" ] && [ "${SONG_COUNT:-0}" != "?" ]; then
     # players use it to read trailing tags. The old parser read "-64" as a
     # start of NaN, sent a 206 with a nonsense Content-Length, and then broke
     # the connection when the read stream threw.
-    SUFFIX_HDRS=$(api -b "$COOKIE" -o /dev/null -D - -H "Range: bytes=-64" "${BASE}/api/music/${FIRST_ID}/stream" 2>/dev/null | tr -d '
-')
+    SUFFIX_HDRS=$(api -b "$COOKIE" -o /dev/null -D - -H "Range: bytes=-64" "${BASE}/api/music/${FIRST_ID}/stream" 2>/dev/null | tr -d '\r')
     SUFFIX_CODE=$(echo "$SUFFIX_HDRS" | head -1 | awk '{print $2}')
     SUFFIX_LEN=$(echo "$SUFFIX_HDRS" | grep -i '^content-length:' | awk '{print $2}')
     if [ "$SUFFIX_CODE" = "206" ] && [ "$SUFFIX_LEN" = "64" ]; then
@@ -141,6 +146,14 @@ if [ "${SONG_COUNT:-0}" != "0" ] && [ "${SONG_COUNT:-0}" != "?" ]; then
       pass "GET /api/music/:id/stream with an out-of-range request → HTTP 416"
     else
       fail "GET /api/music/:id/stream past EOF → HTTP ${BADRANGE_CODE} (expected 416)"
+    fi
+
+    # Skipping a song drops the connection mid-stream; the server must shrug it off.
+    api --max-time 1 --limit-rate 2k -b "$COOKIE" -o /dev/null "${BASE}/api/music/${FIRST_ID}/stream"
+    if api "${BASE}/api/health" | grep -q '"ok"'; then
+      pass "Stream abandoned by the client → server still healthy"
+    else
+      fail "Server unhealthy after a client abandoned a stream (see routes/music.js sendFile)"
     fi
 
     if [ "$HAS_COVER" = "True" ] || [ "$HAS_COVER" = "true" ] || [ "$HAS_COVER" = "1" ]; then
@@ -238,11 +251,21 @@ fi
 hdr "User Data (Likes & Playlists)"
 # ════════════════════════════════════════════════════════════
 
-LIKES=$(api -b "$COOKIE" "${BASE}/api/me/data/likes")
-if echo "$LIKES" | grep -qE '^\{|^\[|null'; then
-  pass "GET /api/me/data/likes → accessible"
+# The keys the app actually uses (frontend/src/store/userDataStore.js). GET
+# returns the stored list itself, or null — not {"data": …} like the PUT body —
+# so what gets written back afterwards is exactly what was read.
+is_list() { python3 -c "import sys,json; v=json.load(sys.stdin); sys.exit(0 if v is None or isinstance(v,list) else 1)" 2>/dev/null; }
+# $1: key; the list arrives on stdin (a long one is too big for a command line).
+put_userdata() {
+  { printf '{"data":'; cat; printf '}'; } | api -b "$COOKIE" -o /dev/null -w "%{http_code}" \
+    -X PUT "${BASE}/api/me/data/$1" -H "Content-Type: application/json" --data-binary @-
+}
+
+LIKES=$(api -b "$COOKIE" "${BASE}/api/me/data/liked_songs")
+if echo "$LIKES" | is_list; then
+  pass "GET /api/me/data/liked_songs → accessible"
 else
-  fail "GET /api/me/data/likes → unexpected: ${LIKES}"
+  fail "GET /api/me/data/liked_songs → unexpected: ${LIKES:0:120}"
 fi
 
 PLAYLISTS_RESP=$(api -b "$COOKIE" "${BASE}/api/me/data/playlists")
@@ -266,21 +289,115 @@ else
   fail "PUT /api/me/data/youtube_search_history → HTTP ${YT_HISTORY_CODE}"
 fi
 
-# Like/unlike a song (round-trip test)
-if [ -n "${FIRST_ID:-}" ]; then
-  # Get current likes
-  CURRENT_LIKES=$(echo "$LIKES" | python3 -c "import sys,json; d=json.load(sys.stdin); print(json.dumps(d.get('data',[]) if isinstance(d,dict) else []))" 2>/dev/null || echo "[]")
-  # Add the song
-  NEW_LIKES=$(python3 -c "import json,sys; likes=json.loads('${CURRENT_LIKES}'); likes.append('${FIRST_ID}') if '${FIRST_ID}' not in likes else None; print(json.dumps(likes))" 2>/dev/null || echo "[]")
-  LIKE_CODE=$(api -b "$COOKIE" -o /dev/null -w "%{http_code}" -X PUT "${BASE}/api/me/data/likes" \
-    -H "Content-Type: application/json" -d "{\"data\":${NEW_LIKES}}")
-  if [ "$LIKE_CODE" = "200" ]; then
-    pass "PUT /api/me/data/likes → like saved (HTTP 200)"
-    # Restore original
-    api -b "$COOKIE" -X PUT "${BASE}/api/me/data/likes" \
-      -H "Content-Type: application/json" -d "{\"data\":${CURRENT_LIKES}}" >/dev/null
+# Like a song and put the list back (round-trip test). Nothing is written unless
+# the current likes were read properly: they are what gets restored.
+if [ -n "${FIRST_ID:-}" ] && echo "$LIKES" | is_list; then
+  [ "$LIKES" = "null" ] && ORIGINAL_LIKES='[]' || ORIGINAL_LIKES="$LIKES"
+  NEW_LIKES=$(echo "$ORIGINAL_LIKES" | python3 -c "import sys,json; l=json.load(sys.stdin); print(json.dumps(l if sys.argv[1] in l else l+[sys.argv[1]]))" "$FIRST_ID")
+  LIKE_CODE=$(echo "$NEW_LIKES" | put_userdata liked_songs)
+  SAVED=$(api -b "$COOKIE" "${BASE}/api/me/data/liked_songs")
+  if [ "$LIKE_CODE" = "200" ] && echo "$SAVED" | grep -q "\"${FIRST_ID}\""; then
+    pass "PUT /api/me/data/liked_songs → like saved and read back"
   else
-    fail "PUT /api/me/data/likes → HTTP ${LIKE_CODE}"
+    fail "PUT /api/me/data/liked_songs → HTTP ${LIKE_CODE}, or the like didn't read back"
+  fi
+  RESTORE_CODE=$(echo "$ORIGINAL_LIKES" | put_userdata liked_songs)
+  [ "$RESTORE_CODE" = "200" ] || fail "Restoring the liked songs failed (HTTP ${RESTORE_CODE}) — they may hold one extra song"
+fi
+
+# Likes and playlists are saved as whole lists, and Express's default 100kb body
+# limit made every save fail once they outgrew it. ~200kb, under a scratch key.
+BIG_CODE=$(python3 -c "import json; print(json.dumps(['x' * 36] * 5000))" | put_userdata test_sh_payload)
+if [ "$BIG_CODE" = "200" ]; then
+  pass "PUT /api/me/data/:key with a 200kb list → HTTP 200"
+else
+  fail "PUT /api/me/data/:key with a 200kb list → HTTP ${BIG_CODE} (express.json limit too low?)"
+fi
+echo '[]' | put_userdata test_sh_payload >/dev/null
+
+# ════════════════════════════════════════════════════════════
+hdr "Cross-origin access"
+# ════════════════════════════════════════════════════════════
+
+# Prints the Access-Control-Allow-Origin the server answers an origin with.
+cors_answer() {
+  api -D - -o /dev/null -H "Origin: $1" "${BASE}/api/health" | tr -d '\r' \
+    | sed -n 's/^[Aa]ccess-[Cc]ontrol-[Aa]llow-[Oo]rigin: //p'
+}
+if [ "${CORS_ALLOW_ALL:-0}" = "1" ]; then
+  warn "CORS_ALLOW_ALL=1 — every website is accepted; allowlist checks skipped"
+else
+  if [ -z "$(cors_answer https://test-sh.someone-else.ts.net)" ]; then
+    pass "CORS → a host on somebody else's tailnet is refused"
+  else
+    fail "CORS → any *.ts.net site can call the API with the user's cookie"
+  fi
+  if [ "$(cors_answer https://localhost)" = "https://localhost" ]; then
+    pass "CORS → https://localhost (the Android app) is accepted"
+  else
+    fail "CORS → https://localhost is refused: the Android app cannot connect"
+  fi
+  if [ -n "${TAILNET_DOMAIN:-}" ]; then
+    if [ "$(cors_answer "https://test-sh.${TAILNET_DOMAIN}")" = "https://test-sh.${TAILNET_DOMAIN}" ]; then
+      pass "CORS → hosts on ${TAILNET_DOMAIN} are accepted"
+    else
+      fail "CORS → TAILNET_DOMAIN=${TAILNET_DOMAIN} is set but its hosts are refused — re-run bash deploy.sh"
+    fi
+  fi
+fi
+
+# ════════════════════════════════════════════════════════════
+hdr "Deployment & maintenance"
+# ════════════════════════════════════════════════════════════
+
+# Two uploads with the same title must not share a file name.
+if grep -q '\[%(id)s\]' backend/src/services/ytdlp.js 2>/dev/null; then
+  pass "Downloads carry the video id in their file name"
+else
+  fail "Download file names lost the video id — same-title videos overwrite each other"
+fi
+if grep -q "'.loudness-'" backend/src/services/scanner.js 2>/dev/null; then
+  pass "Library scan skips the loudness pass's temporary files"
+else
+  fail "Library scan would index .loudness-* temporary files as songs"
+fi
+
+# The PO-token plugin and server have to be the same version.
+IMG_VERSION=$(sed -n 's/.*image: brainicism\/bgutil-ytdlp-pot-provider:\([0-9][0-9.]*\).*/\1/p' docker-compose.yml 2>/dev/null | head -1)
+PIP_VERSION=$(sed -n 's/^ARG BGUTIL_VERSION=//p' backend/Dockerfile 2>/dev/null | tr -d '\r')
+if [ -n "$IMG_VERSION" ] && [ "$IMG_VERSION" = "$PIP_VERSION" ]; then
+  pass "PO-token server and plugin pinned to the same version (${IMG_VERSION})"
+else
+  fail "PO-token versions differ: image '${IMG_VERSION}', backend/Dockerfile '${PIP_VERSION}'"
+fi
+
+BACKEND_CID=$(cid backend)
+if [ -z "$BACKEND_CID" ]; then
+  warn "Backend container not visible to this user — container checks skipped (try sudo)"
+else
+  # compose must refuse to start without a JWT secret rather than use a public one
+  JWT_OUT=$(JWT_SECRET= docker compose config -q 2>&1) && JWT_RC=0 || JWT_RC=$?
+  if [ "$JWT_RC" != "0" ] && echo "$JWT_OUT" | grep -q 'JWT_SECRET'; then
+    pass "docker compose refuses to start without JWT_SECRET"
+  elif [ "$JWT_RC" = "0" ]; then
+    fail "docker compose accepts an empty JWT_SECRET"
+  else
+    warn "Could not check JWT_SECRET handling: ${JWT_OUT:0:120}"
+  fi
+
+  HAS_INDEX=$(docker exec "$BACKEND_CID" node -e "console.log(require('./src/db').getDb().prepare(\"SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_songs_video'\").get() ? 'yes' : 'no')" 2>/dev/null | tr -d '\r\n')
+  if [ "$HAS_INDEX" = "yes" ]; then
+    pass "Database has the songs.video_id index"
+  else
+    fail "Database is missing idx_songs_video — re-run bash deploy.sh"
+  fi
+
+  # Reads only; used to crash while listing what it had found.
+  DEDUPE_OUT=$(bash dedupe.sh --dry-run 2>&1) && DEDUPE_RC=0 || DEDUPE_RC=$?
+  if [ "$DEDUPE_RC" = "0" ] && ! echo "$DEDUPE_OUT" | grep -q 'Traceback'; then
+    pass "bash dedupe.sh --dry-run → runs cleanly"
+  else
+    fail "bash dedupe.sh --dry-run failed: $(echo "$DEDUPE_OUT" | tail -2)"
   fi
 fi
 
@@ -520,7 +637,7 @@ fi
 
 if [ -n "${LASTFM_API_KEY:-}" ]; then
   # Verify key is inside the container
-  BACKEND_KEY=$(docker exec -i "$(docker ps -q --filter 'label=com.docker.compose.service=backend' | head -1)" \
+  BACKEND_KEY=$(docker exec -i "$(cid backend)" \
     sh -c 'echo "$LASTFM_API_KEY"' 2>/dev/null | tr -d '\r\n')
   if [ "$BACKEND_KEY" = "$LASTFM_API_KEY" ]; then
     pass "LASTFM_API_KEY present inside backend container"

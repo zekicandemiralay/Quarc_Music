@@ -1,6 +1,7 @@
 services:
   gluetun:
-    image: qmcgaw/gluetun:latest
+    # The newest stable v3 release. (":latest" is whatever was last committed.)
+    image: qmcgaw/gluetun:v3
     cap_add:
       - NET_ADMIN
     devices:
@@ -39,7 +40,9 @@ services:
   # like Surfshark's). Stays off the VPN network entirely: it only talks to
   # YouTube's token endpoint, not video traffic, and doesn't need the proxy.
   bgutil-provider:
-    image: brainicism/bgutil-ytdlp-pot-provider:latest
+    # Pinned: the yt-dlp plugin in the backend has to be the same version. To
+    # move on, change this and BGUTIL_VERSION in backend/Dockerfile together.
+    image: brainicism/bgutil-ytdlp-pot-provider:2.0.2
     init: true
     restart: unless-stopped
     networks:
@@ -56,7 +59,9 @@ services:
       - PORT=3001
       - MUSIC_DIR=/music
       - DB_PATH=/app/data/music.db
-      - JWT_SECRET=${JWT_SECRET:-insecure-default-change-in-production}
+      # Required: a default that is published in this repo lets anyone sign
+      # their own admin token.
+      - "JWT_SECRET=${JWT_SECRET:?set it in .env to the value quarc-auth uses (openssl rand -hex 32 makes one)}"
       - ADMIN_USERNAME=${ADMIN_USERNAME:-admin}
       - ADMIN_PASSWORD=${ADMIN_PASSWORD:-}
       - SECURE_COOKIE=${SECURE_COOKIE:-true}
@@ -74,6 +79,7 @@ services:
       - RADIO_LASTFM_FALLBACK=${RADIO_LASTFM_FALLBACK:-off}
       - CORS_ALLOW_ALL=${CORS_ALLOW_ALL:-0}
       - CORS_EXTRA_ORIGINS=${CORS_EXTRA_ORIGINS:-}
+      - TAILNET_DOMAIN=${TAILNET_DOMAIN:-}
       - COVER_CACHE_MB=${COVER_CACHE_MB:-192}
       # Songs an import works on at once (1 = one at a time) — see .env.example.
       - IMPORT_CONCURRENCY=${IMPORT_CONCURRENCY:-3}

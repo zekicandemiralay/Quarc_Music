@@ -28,6 +28,7 @@ For the person who owns and runs the server.
 - [Docker](https://docs.docker.com/get-docker/) and Docker Compose  
 - A machine that stays on, running [Tailscale](https://tailscale.com)
 - Tailscale HTTPS Certificates enabled in the admin console
+- The shared login service, quarc-auth (see Step 2)
 
 That's it. Node.js, nginx, ffmpeg, yt-dlp — everything else runs inside containers.
 
@@ -57,7 +58,17 @@ Open `.env` and fill in:
 MUSIC_DIR=/path/to/your/music
 ```
 
-The rest of the values have working defaults. In production, change `JWT_SECRET` to a long random string.
+`JWT_SECRET` is required — the server will not start without it. The rest of the values have working defaults.
+
+#### Shared login (required)
+
+Sign-in is shared between the Quarc apps and handled by a separate service, **quarc-auth** (the `auth/` folder of the [Quarc_Store](https://github.com/zekicandemiralay/Quarc_Store) repository). Quarc Music talks to it over a Docker network that this project does not create, so both have to exist first:
+
+```bash
+docker network create quarcnet-shared
+```
+
+Then deploy quarc-auth by following its own instructions. Its `.env` and this one must hold the **same** `JWT_SECRET`, and user accounts and passwords live there.
 
 ---
 
@@ -67,28 +78,9 @@ The rest of the values have working defaults. In production, change `JWT_SECRET`
 bash deploy.sh
 ```
 
-On first start:
-- nginx serves the Tailscale certificate from `/var/lib/tailscale/certs/`
-- If no `ADMIN_PASSWORD` is set, one is generated and printed once in the logs
+nginx serves the Tailscale certificate from `/var/lib/tailscale/certs/`.
 
-To see the generated admin password:
-
-```bash
-docker compose logs backend
-```
-
-Look for a box like this:
-
-```
-╔══════════════════════════════════════════╗
-║    Admin account created automatically    ║
-║    Username : admin                       ║
-║    Password : a3f9c1d8e2b7...            ║
-║    Save this — it will not show again     ║
-╚══════════════════════════════════════════╝
-```
-
-**Write this down** — it is only printed once.
+Sign in with your quarc-auth admin account. (The backend logs may print an auto-generated admin password on first start; sign-in goes through quarc-auth, so it is not used.)
 
 ---
 
@@ -104,7 +96,7 @@ The app uses a trusted Tailscale certificate — no browser warnings, no certifi
 
 ### Step 5 — Add your music
 
-1. Log in with `admin` and the generated password
+1. Log in with your quarc-auth admin account
 2. Go to **Library** and click **Scan Library** to index your music folder
 3. To add more music later, just drop files into your `MUSIC_DIR` folder and scan again
 
@@ -158,6 +150,27 @@ bash deploy.sh
 
 The database is stored in a Docker volume and survives rebuilds.
 
+### Upgrading from 1.0.90 or earlier
+
+Before running `deploy.sh`:
+
+- **`JWT_SECRET` must be set in `.env`** (the value quarc-auth uses). There is no default any more: without it every `docker compose` command fails, including the ones `autoheal.sh` runs.
+- If other Quarc apps on **another** tailnet host call this server from the browser, set `TAILNET_DOMAIN` (see [Configuration reference](#configuration-reference)).
+- Run `git pull` first and `bash deploy.sh` second, so that the new deploy script is the one that runs.
+
+The VPN container moves to its pinned image the next time it is recreated. To do that straight away: `docker compose pull gluetun && docker compose up -d gluetun`.
+
+---
+
+### Backups
+
+```bash
+bash backup.sh                              # writes ./backup_<date>/music.db
+bash restore.sh ./backup_20240101_120000    # on the new server
+```
+
+A backup holds the database only. **`.env` is deliberately left out** — it contains your JWT secret and VPN password — so keep your own copy somewhere safe and put it in the project folder before restoring. Music files aren't included either; copy `MUSIC_DIR` separately.
+
 ---
 
 ### Configuration reference
@@ -165,9 +178,12 @@ The database is stored in a Docker volume and survives rebuilds.
 | Variable | Default | Description |
 |---|---|---|
 | `MUSIC_DIR` | `./music` | Path to the music folder on the host |
-| `JWT_SECRET` | *(insecure default)* | Secret for signing login tokens — change this |
+| `JWT_SECRET` | *(required)* | Secret for signing login tokens — the same value as quarc-auth's. `openssl rand -hex 32` makes one |
 | `ADMIN_USERNAME` | `admin` | Admin account username |
-| `ADMIN_PASSWORD` | *(auto-generated)* | Set to override; otherwise printed once in logs |
+| `ADMIN_PASSWORD` | *(empty)* | Your quarc-auth admin password, only needed so `check.sh` and `test.sh` can sign in |
+| `TAILNET_DOMAIN` | *(empty)* | Your tailnet's name, e.g. `tail1234.ts.net`. Lets browser apps served from other hosts on it call the API. Other `*.ts.net` sites are always refused |
+| `CORS_EXTRA_ORIGINS` | *(empty)* | Further origins to accept, comma-separated. The web, desktop and Android apps need nothing here |
+| `CORS_ALLOW_ALL` | `0` | `1` accepts every website — for diagnosing only |
 | `SECURE_COOKIE` | `true` | Keep true — required for HTTPS cookie handling |
 | `YTDLP_RATE_LIMIT` | `2M` | Max download speed for yt-dlp |
 | `LASTFM_API_KEY` | *(empty)* | Last.fm API key for the Radio feature |

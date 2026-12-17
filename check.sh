@@ -32,7 +32,7 @@ COOKIE=$(mktemp)
 trap 'rm -f "$COOKIE"' EXIT
 
 # Resolve container IDs scoped to THIS compose project (avoids matching other projects on the same host)
-PROJECT=$(basename "$(pwd)" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9_-]/_/g')
+PROJECT=${COMPOSE_PROJECT_NAME:-$(basename "$(pwd)" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9_-]//g')}
 cid() { docker ps -q \
   --filter "label=com.docker.compose.project=${PROJECT}" \
   --filter "label=com.docker.compose.service=$1" | head -1; }
@@ -78,11 +78,12 @@ hdr "Docker Containers"
 # ════════════════════════════════════════════════════════════════════════
 
 for svc in gluetun backend frontend; do
-  # Use compose service label — works regardless of project name
-  CID=$(docker ps -q --filter "label=com.docker.compose.service=${svc}" | head -1)
+  CID=$(cid "$svc")
   if [ -z "$CID" ]; then
     # Also check stopped containers
-    CID_ANY=$(docker ps -aq --filter "label=com.docker.compose.service=${svc}" | head -1)
+    CID_ANY=$(docker ps -aq \
+      --filter "label=com.docker.compose.project=${PROJECT}" \
+      --filter "label=com.docker.compose.service=${svc}" | head -1)
     [ -n "$CID_ANY" ] && fail "$svc: exists but is stopped/exited" \
                       || fail "$svc: container not found (never started?)"
     continue

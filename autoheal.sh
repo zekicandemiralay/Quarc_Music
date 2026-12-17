@@ -78,6 +78,25 @@ ENV_FILE=".env"
 COUNTRIES=(Switzerland Norway Poland Romania Germany Austria Sweden "Czech Republic" Spain Finland)
 ts() { date '+%Y-%m-%d %H:%M:%S'; }
 
+# One run at a time: a slow download test or VPN restart can outlast the
+# 5-minute cron interval, and two runs would rotate on top of each other.
+LOCK_FILE=".autoheal.lock"
+if command -v flock >/dev/null 2>&1 && { : >> "$LOCK_FILE"; } 2>/dev/null; then
+  exec 9>> "$LOCK_FILE"
+  if ! flock -n 9; then
+    echo "[$(ts)] The previous run is still going — skipping this one"
+    exit 0
+  fi
+fi
+
+# cron appends our output to autoheal.log for ever. Copying it aside and then
+# emptying it (rather than renaming it) keeps the file cron already has open.
+LOG_FILE="autoheal.log"
+LOG_MAX_BYTES=1048576
+if [ -f "$LOG_FILE" ] && [ "$(wc -c < "$LOG_FILE")" -gt "$LOG_MAX_BYTES" ]; then
+  cp "$LOG_FILE" "${LOG_FILE}.1" && : > "$LOG_FILE"
+fi
+
 PROJECT=$(basename "$(pwd)" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9_-]/_/g')
 BACKEND_CID=$(docker ps -q \
   --filter "label=com.docker.compose.project=${PROJECT}" \
@@ -91,12 +110,13 @@ if [ -z "$BACKEND_CID" ] || [ -z "$GLUETUN_CID" ]; then
   exit 0
 fi
 
-# ── Once a day: the newest yt-dlp and PO-token plugin ──────────────────────
+# ── Once a day: the newest yt-dlp ──────────────────────────────────────────
 # YouTube changes what it checks for all the time and yt-dlp ships fixes for it
 # within days — waiting for the next deploy to pick them up meant running with
-# a known-broken version in between. The PO-token server image is refreshed in
-# the same step, since its version has to match the plugin's. Only something
-# that actually changed gets restarted (pip and `up -d` are no-ops otherwise).
+# a known-broken version in between. The PO-token plugin and its server are
+# NOT moved along: both stay on the version named in docker-compose.yml, since
+# they have to match each other. Only something that actually changed gets
+# restarted (pip and `up -d` are no-ops otherwise).
 UPDATE_STATE_FILE=".autoheal_last_update"
 UPDATE_LAST=0
 [ -f "$UPDATE_STATE_FILE" ] && UPDATE_LAST=$(cat "$UPDATE_STATE_FILE" 2>/dev/null)
@@ -104,10 +124,11 @@ UPDATE_LAST=0
 if [ $(( $(date +%s) - UPDATE_LAST )) -ge 86400 ]; then
   date +%s > "$UPDATE_STATE_FILE"
   YTDLP_BEFORE=$(docker exec "$BACKEND_CID" yt-dlp --version 2>/dev/null | tr -d '\r\n')
-  docker exec "$BACKEND_CID" pip3 install --quiet --break-system-packages --upgrade yt-dlp bgutil-ytdlp-pot-provider >/dev/null 2>&1
+  BGUTIL_VERSION=$(sed -n 's/.*image: brainicism\/bgutil-ytdlp-pot-provider:\([0-9][0-9.]*\).*/\1/p' docker-compose.yml | head -1)
+  docker exec "$BACKEND_CID" pip3 install --quiet --break-system-packages --upgrade yt-dlp "bgutil-ytdlp-pot-provider${BGUTIL_VERSION:+==$BGUTIL_VERSION}" >/dev/null 2>&1
   YTDLP_AFTER=$(docker exec "$BACKEND_CID" yt-dlp --version 2>/dev/null | tr -d '\r\n')
   docker compose pull -q bgutil-provider >/dev/null 2>&1 && docker compose up -d --no-deps bgutil-provider >/dev/null 2>&1
-  echo "[$(ts)] Daily update: yt-dlp ${YTDLP_BEFORE:-?} → ${YTDLP_AFTER:-?}, PO-token plugin and server refreshed"
+  echo "[$(ts)] Daily update: yt-dlp ${YTDLP_BEFORE:-?} → ${YTDLP_AFTER:-?}, PO-token version ${BGUTIL_VERSION:-unpinned}"
 fi
 
 # $1: the cooldown to apply (default: the 30-minute one)
@@ -171,6 +192,13 @@ note_failed_new_country() {
 
 rotate_country() {
   local current next
+  # Without the line there is nothing to rewrite, and gluetun would come back on
+  # the same country however many "switches" were logged.
+  if ! grep -q '^VPN_COUNTRY=' "$ENV_FILE" 2>/dev/null; then
+    echo "[$(ts)] No VPN_COUNTRY line in ${ENV_FILE}, so there is no country to switch (add one to enable rotation)"
+    restart_same_country
+    return
+  fi
   current=$(current_country)
   next=$(next_country "$current")
   echo "[$(ts)] Rotating VPN_COUNTRY ${current:-unknown} → ${next}..."

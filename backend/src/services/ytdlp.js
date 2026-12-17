@@ -170,6 +170,12 @@ const HARD_TIMEOUT_MS = 5 * 60 * 1000;
 // to wait for it to finish, time out, or for the whole server to restart,
 // and even a timeout only abandoned the js-side Promise while the real
 // yt-dlp process kept running untracked, writing to disk indefinitely.
+// The video id is part of the file name: two uploads with the same channel and
+// title would otherwise land on the same path, the second silently replacing
+// the first one's audio. The title is cut by bytes (not characters) so that a
+// long one can't push the name past the filesystem's limit.
+const OUTPUT_TEMPLATE = '%(uploader)s/%(title).180B [%(id)s].%(ext)s';
+
 // One attempt, one way of asking (wayArgs — see downloadAudio below).
 function downloadOnce(videoId, outputDir, onProgress, signal, wayArgs = []) {
   return new Promise((resolve, reject) => {
@@ -187,7 +193,7 @@ function downloadOnce(videoId, outputDir, onProgress, signal, wayArgs = []) {
       ...THUMB_ARGS,
       '--parse-metadata', 'title:%(artist)s - %(title)s',
       '--newline',
-      '-o', `${tmpDir}/%(uploader)s/%(title)s.%(ext)s`,
+      '-o', `${tmpDir}/${OUTPUT_TEMPLATE}`,
       '--no-playlist',
       ...PROXY_ARGS,
       ...RATE_ARGS,
@@ -358,7 +364,7 @@ function downloadBySearch(query, outputDir, onProgress) {
       ...THUMB_ARGS,
       '--parse-metadata', 'title:%(artist)s - %(title)s',
       '--newline',
-      '-o', `${outputDir}/%(uploader)s/%(title)s.%(ext)s`,
+      '-o', `${outputDir}/${OUTPUT_TEMPLATE}`,
       '--no-playlist',
       ...PROXY_ARGS,
       ...RATE_ARGS,

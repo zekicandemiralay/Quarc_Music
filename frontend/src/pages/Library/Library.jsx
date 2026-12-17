@@ -1,4 +1,4 @@
-﻿import { useState, useEffect, useRef, useCallback } from 'react';
+﻿import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { createPortal } from 'react-dom';
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { Play, Search, RefreshCw, Music, Youtube, Heart, ListPlus, X, Shuffle, Download, WifiOff, Sparkles, Clock, Mic2, ListOrdered, MoreHorizontal, ListMusic, Share2 } from 'lucide-react';
@@ -44,7 +44,10 @@ function norm(s) {
 
 function OfflineButton({ songs, playlistId }) {
   const { t } = useTranslation();
-  const { cachedIds, downloading, cacheSongs, removeSongs } = useOfflineStore();
+  const cachedIds = useOfflineStore((s) => s.cachedIds);
+  const downloading = useOfflineStore((s) => s.downloading);
+  const cacheSongs = useOfflineStore((s) => s.cacheSongs);
+  const removeSongs = useOfflineStore((s) => s.removeSongs);
   const setPlaylistOffline = useUserDataStore((s) => s.setPlaylistOffline);
   // The playlist's own "keep this offline" flag, set by "Save offline". It is
   // what makes a song you ADD to the playlist download automatically — and it is
@@ -186,8 +189,10 @@ function fmt(s) {
 
 function AddToPlaylistMenu({ songId, song, onClose, onQueueAdded, position }) {
   const { t } = useTranslation();
-  const { playlists, addToPlaylist, createPlaylist } = useUserDataStore();
-  const { addToQueue } = usePlayerStore();
+  const playlists = useUserDataStore((s) => s.playlists);
+  const addToPlaylist = useUserDataStore((s) => s.addToPlaylist);
+  const createPlaylist = useUserDataStore((s) => s.createPlaylist);
+  const addToQueue = usePlayerStore((s) => s.addToQueue);
   const [newName, setNewName] = useState('');
 
   function handleAddToQueue() {
@@ -266,13 +271,18 @@ function AddToPlaylistMenu({ songId, song, onClose, onQueueAdded, position }) {
 // its rows the same action surface without duplicating this.
 export function MobileSongActionSheet({ song, onClose, onQueueAdded, onShare, currentPlaylistId, onRemoveFromPlaylist }) {
   const { t } = useTranslation();
-  const { likedSongs, toggleLike, playlists, addToPlaylist, createPlaylist } = useUserDataStore();
-  const { addToQueue } = usePlayerStore();
-  const { cachedIds, downloading, cacheSong, removeSong } = useOfflineStore();
+  const liked = useUserDataStore((s) => s.likedSongs.includes(song.id));
+  const toggleLike = useUserDataStore((s) => s.toggleLike);
+  const playlists = useUserDataStore((s) => s.playlists);
+  const addToPlaylist = useUserDataStore((s) => s.addToPlaylist);
+  const createPlaylist = useUserDataStore((s) => s.createPlaylist);
+  const addToQueue = usePlayerStore((s) => s.addToQueue);
+  const cached = useOfflineStore((s) => s.cachedIds.has(song.id));
+  const progress = useOfflineStore((s) => s.downloading[song.id]);
+  const cacheSong = useOfflineStore((s) => s.cacheSong);
+  const removeSong = useOfflineStore((s) => s.removeSong);
   const navigate = useNavigate();
-  const liked = likedSongs.includes(song.id);
-  const cached = cachedIds.has(song.id);
-  const isDownloading = typeof downloading[song.id] === 'number';
+  const isDownloading = typeof progress === 'number';
   const [newName, setNewName] = useState('');
 
   // Swipe-down to dismiss
@@ -406,7 +416,7 @@ export function MobileSongActionSheet({ song, onClose, onQueueAdded, onShare, cu
           {isDownloading ? (
             <button disabled className="w-full flex items-center gap-4 px-5 py-3.5 opacity-60">
               <Download size={20} className="text-zinc-400" />
-              <span className="text-white text-sm">{t('contextMenu.download')}… {downloading[song.id]}%</span>
+              <span className="text-white text-sm">{t('contextMenu.download')}… {progress}%</span>
             </button>
           ) : cached ? (
             <button
@@ -525,9 +535,22 @@ export default function Library({ view = 'all' }) {
   const queueToastTimer = useRef(null);
   const swipeRef = useRef({ startX: 0, startY: 0, song: null, el: null, isH: false, lastDx: 0 });
   const songListRef = useRef(null);
-  const { playSong, currentSong, isPlaying, shufflePlay, addToQueue } = usePlayerStore();
-  const { cachedIds, downloading } = useOfflineStore();
-  const { likedSongs, playlists, toggleLike, removeFromPlaylist } = useUserDataStore();
+  // One selector per value: the player store's currentTime changes several times
+  // a second, and subscribing to the whole store re-rendered every row with it.
+  const playSong = usePlayerStore((s) => s.playSong);
+  const shufflePlay = usePlayerStore((s) => s.shufflePlay);
+  const addToQueue = usePlayerStore((s) => s.addToQueue);
+  const currentSongId = usePlayerStore((s) => s.currentSong?.id);
+  const isPlaying = usePlayerStore((s) => s.isPlaying);
+  const cachedIds = useOfflineStore((s) => s.cachedIds);
+  const downloading = useOfflineStore((s) => s.downloading);
+  const likedSongs = useUserDataStore((s) => s.likedSongs);
+  const playlists = useUserDataStore((s) => s.playlists);
+  const toggleLike = useUserDataStore((s) => s.toggleLike);
+  const removeFromPlaylist = useUserDataStore((s) => s.removeFromPlaylist);
+  // Looked up once per song below, so built once rather than searched each time.
+  const songsById = useMemo(() => new Map(songs.map((s) => [s.id, s])), [songs]);
+  const likedSet = useMemo(() => new Set(likedSongs), [likedSongs]);
   const radioMode = useRadioStore((s) => s.radioMode);
   // Artist pages play like a playlist too — queue every song by this artist
   // in order and start at the one clicked, rather than library browsing's
@@ -675,11 +698,11 @@ export default function Library({ view = 'all' }) {
   let visibleSongs = songs;
   if (view === 'liked') {
     // likedSongs is oldest-first (appended); reverse so newest liked appears at top
-    visibleSongs = [...likedSongs].reverse().map((id) => songs.find((s) => s.id === id)).filter(Boolean);
+    visibleSongs = [...likedSongs].reverse().map((id) => songsById.get(id)).filter(Boolean);
   }
   if (view === 'playlist' && currentPlaylist) {
     // Oldest-first: matches Spotify playlist order (songs added later appear at the bottom)
-    visibleSongs = [...currentPlaylist.songs].map((id) => songs.find((s) => s.id === id)).filter(Boolean);
+    visibleSongs = currentPlaylist.songs.map((id) => songsById.get(id)).filter(Boolean);
   }
   if (view === 'mix') visibleSongs = mixData ? mixData.songs : [];
   if (view === 'featured') visibleSongs = featuredData ? featuredData.songs : [];
@@ -831,8 +854,8 @@ export default function Library({ view = 'all' }) {
           </div>
 
           {paginated.map((song, i) => {
-            const active = currentSong?.id === song.id;
-            const liked = likedSongs.includes(song.id);
+            const active = currentSongId === song.id;
+            const liked = likedSet.has(song.id);
             const isHov = hovered === song.id;
             const justHighlighted = highlightId === song.id;
             return (

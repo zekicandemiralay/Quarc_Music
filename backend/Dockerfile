@@ -10,8 +10,10 @@
 # a flagged IP kept failing.
 FROM node:22-alpine
 
+# Same version as the bgutil-provider image in docker-compose.yml.
+ARG BGUTIL_VERSION=2.0.2
 RUN apk add --no-cache ffmpeg python3 py3-pip && \
-    pip3 install --break-system-packages yt-dlp bgutil-ytdlp-pot-provider --upgrade
+    pip3 install --break-system-packages --upgrade yt-dlp "bgutil-ytdlp-pot-provider==${BGUTIL_VERSION}"
 
 WORKDIR /app
 

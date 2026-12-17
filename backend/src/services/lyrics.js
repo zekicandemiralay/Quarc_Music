@@ -356,10 +356,11 @@ function startLyricsLookup(filepath) {
   return (async () => {
     try {
       const mm = require('music-metadata'); // loaded on first use; only downloads need it here
+      const { titleFromFilename } = require('./scanner');
       const { common, format } = await mm.parseFile(filepath, { duration: true, skipCovers: true });
       // The same fallbacks scanner.js applies when it stores the song, so the
       // lookup uses exactly the title/artist/album the library will show.
-      const title = common.title || path.basename(filepath, path.extname(filepath));
+      const title = common.title || titleFromFilename(filepath);
       const artist = common.artist || 'Unknown Artist';
       const album = common.album || 'Unknown Album';
       return { done: true, result: await fetchLyrics(artist, title, album, format.duration || 0) };

@@ -12,6 +12,16 @@ const AUDIO_EXTS = new Set(['.mp3', '.flac', '.wav', '.ogg', '.m4a', '.opus', '.
 // a duplicate pointing at a file that is about to move or vanish.
 const INTERNAL_DIRS = new Set(['.importing', '.redownload']);
 
+// The same, for single files: the re-encoded copy services/loudness.js writes
+// next to a song before renaming it over the original.
+const INTERNAL_FILE_PREFIX = '.loudness-';
+
+// Downloads are saved as "Title [videoId].mp3" (see services/ytdlp.js). The id
+// is there to keep file names apart, not to be shown as part of a title.
+function titleFromFilename(filepath) {
+  return path.basename(filepath, path.extname(filepath)).replace(/ \[[A-Za-z0-9_-]{11}\]$/, '');
+}
+
 function walkDir(dir) {
   const files = [];
   if (!fs.existsSync(dir)) return files;
@@ -20,7 +30,7 @@ function walkDir(dir) {
     if (entry.isDirectory() && INTERNAL_DIRS.has(entry.name)) continue;
     if (entry.isDirectory()) {
       files.push(...walkDir(fullPath));
-    } else if (AUDIO_EXTS.has(path.extname(entry.name).toLowerCase())) {
+    } else if (!entry.name.startsWith(INTERNAL_FILE_PREFIX) && AUDIO_EXTS.has(path.extname(entry.name).toLowerCase())) {
       files.push(fullPath);
     }
   }
@@ -41,7 +51,7 @@ async function scanFile(filepath) {
       id: existing?.id || uuidv4(),
       filename: path.basename(filepath),
       filepath,
-      title: common.title || path.basename(filepath, path.extname(filepath)),
+      title: common.title || titleFromFilename(filepath),
       artist: common.artist || null,
       album: common.album || null,
       duration: format.duration || existing?.duration || 0,
@@ -118,4 +128,4 @@ async function scanMusicDir(dir) {
   return count;
 }
 
-module.exports = { scanMusicDir, scanFile, refreshSongFile };
+module.exports = { scanMusicDir, scanFile, refreshSongFile, titleFromFilename };

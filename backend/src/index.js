@@ -1,7 +1,7 @@
 const express = require('express');
 const cors = require('cors');
 const cookieParser = require('cookie-parser');
-const { initDb } = require('./db');
+const { initDb, failStaleDownloads, closeDb } = require('./db');
 const authRoutes = require('./routes/auth');
 const adminRoutes = require('./routes/admin');
 const musicRoutes = require('./routes/music');
@@ -32,37 +32,49 @@ const PORT = process.env.PORT || 3001;
 // for the app most people use. Hence an allowlist wide enough to cover every
 // real client rather than an exact string:
 //   * no Origin at all — same-origin (the web app through nginx), Tauri
-//     desktop, curl, check.sh
+//     desktop, curl, check.sh. Browsers do send Origin on same-origin writes,
+//     so an origin naming the host the request came in on is accepted too.
 //   * localhost on any scheme/port — Capacitor's WebView origin differs by
 //     platform and version (https://localhost on Android 6, capacitor://
 //     on iOS), and Vite dev runs on :5173
-//   * anything on the Tailscale domain — the web app and sibling Quarc apps
+//   * hosts on your own tailnet, named by TAILNET_DOMAIN — sibling Quarc apps.
+//     Never all of *.ts.net: anybody can get a name under it. Unset means no
+//     other ts.net host is accepted.
 //
 // A rejected origin is logged with what it was, so if some client turns up
 // speaking an origin not listed here, the fix is obvious rather than a
 // mystery. CORS_ALLOW_ALL=1 restores the old behaviour without a code change.
 const ALLOW_ALL_ORIGINS = process.env.CORS_ALLOW_ALL === '1';
 const EXTRA_ORIGINS = (process.env.CORS_EXTRA_ORIGINS || '').split(',').map((o) => o.trim()).filter(Boolean);
+const configuredTailnet = (process.env.TAILNET_DOMAIN || '').trim().toLowerCase().replace(/^\*?\./, '').replace(/\.$/, '');
+// "ts.net" itself would be the wildcard again.
+const TAILNET_DOMAIN = configuredTailnet === 'ts.net' ? '' : configuredTailnet;
 
-function originAllowed(origin) {
+function originAllowed(origin, requestHost) {
   if (!origin || ALLOW_ALL_ORIGINS) return true;
   if (EXTRA_ORIGINS.includes(origin)) return true;
   let url;
   try { url = new URL(origin); } catch { return false; }
-  if (url.hostname === 'localhost' || url.hostname === '127.0.0.1' || url.hostname === '[::1]') return true;
-  if (url.hostname.endsWith('.ts.net')) return true;
+  const host = url.hostname;
+  if (host === 'localhost' || host === '127.0.0.1' || host === '[::1]') return true;
+  // Compared without the port: nginx passes Host on without it.
+  if (requestHost && host === requestHost.split(':')[0].toLowerCase()) return true;
+  if (TAILNET_DOMAIN && (host === TAILNET_DOMAIN || host.endsWith(`.${TAILNET_DOMAIN}`))) return true;
   return false;
 }
 
-app.use(cors({
-  credentials: true,
-  origin: (origin, cb) => {
-    if (originAllowed(origin)) return cb(null, true);
-    console.warn(`CORS: refused origin ${origin} — add it to CORS_EXTRA_ORIGINS in .env if this is a real client`);
-    cb(null, false);
-  },
+app.use(cors((req, cb) => {
+  const { origin, host } = req.headers;
+  const allowed = originAllowed(origin, host);
+  if (!allowed) {
+    console.warn(`CORS: refused origin ${origin} — set TAILNET_DOMAIN or add it to CORS_EXTRA_ORIGINS in .env if this is a real client`);
+  }
+  cb(null, { credentials: true, origin: allowed });
 }));
-app.use(express.json());
+// The default limit is 100kb, which a few hundred liked songs or a couple of
+// big playlists (stored as whole song objects) is enough to pass — every save
+// after that was refused with a 413.
+app.use(express.json({ limit: '5mb' }));
 app.use(cookieParser());
 
 // Minimal request log — method, path, status, response time
@@ -87,6 +99,7 @@ if (!process.env.JWT_SECRET) {
 }
 
 initDb();
+failStaleDownloads();
 
 // Public
 app.use('/api/auth', authRoutes);
@@ -126,10 +139,30 @@ process.on('unhandledRejection', (reason) => {
   console.error('UNHANDLED REJECTION — a request likely hung. This is a bug; wrap the handler in asyncRoute():', reason);
 });
 
-app.listen(PORT, '0.0.0.0', () => {
+const server = app.listen(PORT, '0.0.0.0', () => {
   console.log(`Backend running on port ${PORT}`);
   console.log(`Music directory: ${process.env.MUSIC_DIR || '/music'}`);
   // An import cut off by this restart (a deploy, say) carries on by itself.
   // A few seconds' grace so the server is fully up first.
   setTimeout(() => importRoutes.resumeInterruptedImports(), 3000);
 });
+
+// Docker stops the container with SIGTERM. Node running as PID 1 ignores it
+// unless there is a handler, so every deploy sat out the grace period and then
+// killed the process outright.
+let stopping = false;
+function shutdown(signal) {
+  if (stopping) return;
+  stopping = true;
+  console.log(`${signal} received — shutting down`);
+  const exit = () => {
+    try { closeDb(); } catch (err) { console.error('Closing the database failed:', err.message); }
+    process.exit(0);
+  };
+  server.close(exit);
+  server.closeIdleConnections?.();
+  // A song still streaming would hold the server open; don't wait for it.
+  setTimeout(exit, 5000).unref();
+}
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('SIGINT', () => shutdown('SIGINT'));
