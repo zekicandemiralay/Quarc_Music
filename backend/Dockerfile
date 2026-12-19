@@ -12,8 +12,13 @@ FROM node:22-alpine
 
 # Same version as the bgutil-provider image in docker-compose.yml.
 ARG BGUTIL_VERSION=2.0.2
+# yt-dlp-ejs provides the JS challenge-solver scripts (the "n challenge") that
+# run inside the node runtime above — without them yt-dlp warns "n challenge
+# solving failed", resolves fewer formats and risks throttled downloads.
+# Unpinned on purpose: like yt-dlp itself, the scripts must track YouTube, and
+# there is no sidecar to version-match (unlike the bgutil plugin below).
 RUN apk add --no-cache ffmpeg python3 py3-pip && \
-    pip3 install --break-system-packages --upgrade yt-dlp "bgutil-ytdlp-pot-provider==${BGUTIL_VERSION}"
+    pip3 install --break-system-packages --upgrade yt-dlp yt-dlp-ejs "bgutil-ytdlp-pot-provider==${BGUTIL_VERSION}"
 
 WORKDIR /app
 

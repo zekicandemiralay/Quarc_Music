@@ -50,7 +50,7 @@ upgrade_ytdlp() {
   plugin_version=$(sed -n 's/.*image: brainicism\/bgutil-ytdlp-pot-provider:\([0-9][0-9.]*\).*/\1/p' docker-compose.yml | head -1)
   # Not fatal: the image already has a copy, and stopping here (set -e) left
   # the frontend un-rebuilt.
-  docker compose exec -T backend pip3 install --break-system-packages --upgrade yt-dlp \
+  docker compose exec -T backend pip3 install --break-system-packages --upgrade yt-dlp yt-dlp-ejs \
     "bgutil-ytdlp-pot-provider${plugin_version:+==$plugin_version}" \
     || warn "yt-dlp was not upgraded — the backend keeps the copy it has"
 }

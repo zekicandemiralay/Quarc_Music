@@ -113,7 +113,9 @@ fi
 # ── Once a day: the newest yt-dlp ──────────────────────────────────────────
 # YouTube changes what it checks for all the time and yt-dlp ships fixes for it
 # within days — waiting for the next deploy to pick them up meant running with
-# a known-broken version in between. The PO-token plugin and its server are
+# a known-broken version in between. yt-dlp-ejs (the JS challenge-solver
+# scripts) rides along in the same command — it must match the yt-dlp running
+# it, same as yt-dlp itself tracks YouTube. The PO-token plugin and its server are
 # NOT moved along: both stay on the version named in docker-compose.yml, since
 # they have to match each other. Only something that actually changed gets
 # restarted (pip and `up -d` are no-ops otherwise).
@@ -125,7 +127,7 @@ if [ $(( $(date +%s) - UPDATE_LAST )) -ge 86400 ]; then
   date +%s > "$UPDATE_STATE_FILE"
   YTDLP_BEFORE=$(docker exec "$BACKEND_CID" yt-dlp --version 2>/dev/null | tr -d '\r\n')
   BGUTIL_VERSION=$(sed -n 's/.*image: brainicism\/bgutil-ytdlp-pot-provider:\([0-9][0-9.]*\).*/\1/p' docker-compose.yml | head -1)
-  docker exec "$BACKEND_CID" pip3 install --quiet --break-system-packages --upgrade yt-dlp "bgutil-ytdlp-pot-provider${BGUTIL_VERSION:+==$BGUTIL_VERSION}" >/dev/null 2>&1
+  docker exec "$BACKEND_CID" pip3 install --quiet --break-system-packages --upgrade yt-dlp yt-dlp-ejs "bgutil-ytdlp-pot-provider${BGUTIL_VERSION:+==$BGUTIL_VERSION}" >/dev/null 2>&1
   YTDLP_AFTER=$(docker exec "$BACKEND_CID" yt-dlp --version 2>/dev/null | tr -d '\r\n')
   docker compose pull -q bgutil-provider >/dev/null 2>&1 && docker compose up -d --no-deps bgutil-provider >/dev/null 2>&1
   echo "[$(ts)] Daily update: yt-dlp ${YTDLP_BEFORE:-?} → ${YTDLP_AFTER:-?}, PO-token version ${BGUTIL_VERSION:-unpinned}"
