@@ -6,11 +6,14 @@ const PRECACHE = self.__PRECACHE_MANIFEST__ || [];
 
 self.addEventListener('install', (e) => {
   // Pre-cache every asset while the user is online so offline works immediately.
+  // 'reload' skips the browser's HTTP cache: an old '/' from there would install
+  // the previous version of the app again after a deploy.
+  const fresh = (url) => new Request(url, { cache: 'reload' });
   e.waitUntil(
     caches.open(CACHE)
       .then((c) => Promise.all([
-        c.add('/'),
-        ...PRECACHE.map((url) => c.add(url).catch(() => {})),
+        c.add(fresh('/')),
+        ...PRECACHE.map((url) => c.add(fresh(url)).catch(() => {})),
       ]))
       .then(() => self.skipWaiting())
   );
@@ -68,10 +71,14 @@ self.addEventListener('fetch', (e) => {
   // Cache-first: serve from cache instantly, refresh in background.
   e.respondWith(
     caches.match(e.request.mode === 'navigate' ? '/' : e.request).then((cached) => {
-      const networkFetch = fetch(e.request).then((res) => {
+      // Files under /assets/ never change under the same name. Anything else
+      // is checked with the server, not taken from the browser's HTTP cache.
+      const options = pathname.startsWith('/assets/') ? undefined : { cache: 'no-cache' };
+      const networkFetch = fetch(e.request, options).then((res) => {
         if (res.ok) {
           const key = e.request.mode === 'navigate' ? '/' : e.request;
-          caches.open(CACHE).then((c) => c.put(key, res.clone()));
+          const copy = res.clone(); // before the page starts reading res
+          caches.open(CACHE).then((c) => c.put(key, copy));
         }
         return res;
       }).catch(() => null);
