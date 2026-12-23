@@ -457,5 +457,17 @@
     "emptySharedPlaylist": "No songs yet — add one from your library",
     "deletePlaylistConfirm": "Delete \"{{name}}\" for everyone in it? This can't be undone.",
     "removeSongConfirm": "Remove \"{{title}}\" from this playlist for everyone in it?"
+  },
+  "watch": {
+    "title": "Watch remote",
+    "hint": "Open Quarc Remote on your Garmin watch and enter the 6-digit code it shows.",
+    "code": "6-digit code",
+    "pair": "Pair watch",
+    "paired": "Paired. Your watch is ready.",
+    "badCode": "That code is wrong or has expired.",
+    "tooMany": "Too many attempts. Wait a few minutes.",
+    "failed": "Something went wrong. Try again.",
+    "pairedOn": "paired {{date}}",
+    "remove": "Remove"
   }
 }

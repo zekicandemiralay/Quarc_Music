@@ -16,6 +16,8 @@ const radioRoutes = require('./routes/radio');
 const exportRoutes = require('./routes/export');
 const friendsRoutes = require('./routes/friends');
 const sharedPlaylistsRoutes = require('./routes/sharedPlaylists');
+const remoteRoutes = require('./routes/remote');
+const remoteHub = require('./services/remoteHub');
 
 const app = express();
 const PORT = process.env.PORT || 3001;
@@ -82,7 +84,8 @@ app.use((req, res, next) => {
   const start = Date.now();
   res.on('finish', () => {
     const ms = Date.now() - start;
-    if (req.path !== '/api/health') {
+    // A paired watch asks for the current song every few seconds.
+    if (req.path !== '/api/health' && !req.originalUrl.startsWith('/api/remote/now')) {
       console.log(`${req.method} ${req.path} ${res.statusCode} ${ms}ms`);
     }
   });
@@ -119,6 +122,7 @@ app.use('/api/radio', radioRoutes);
 app.use('/api/export', exportRoutes);
 app.use('/api/friends', friendsRoutes);
 app.use('/api/shared-playlists', sharedPlaylistsRoutes);
+app.use('/api/remote', remoteRoutes); // does its own auth: see the file
 
 // Anything a route throws, or hands to next(err), lands here instead of
 // Express's default HTML error page (which leaks a stack trace to the
@@ -159,6 +163,7 @@ function shutdown(signal) {
     try { closeDb(); } catch (err) { console.error('Closing the database failed:', err.message); }
     process.exit(0);
   };
+  remoteHub.closeAll();
   server.close(exit);
   server.closeIdleConnections?.();
   // A song still streaming would hold the server open; don't wait for it.

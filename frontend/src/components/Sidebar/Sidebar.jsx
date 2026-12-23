@@ -2,7 +2,7 @@
 import { useState, useEffect, useCallback } from 'react';
 import { createPortal } from 'react-dom';
 import { NavLink, useNavigate } from 'react-router-dom';
-import { Youtube, Library, Heart, ListMusic, Plus, ShieldCheck, LogOut, Trash2, Check, KeyRound, X, BarChart2, Sparkles, Clock, Mic2, Music, Home, Download, RefreshCw, CheckCircle, ExternalLink, Radio, ArrowDownToLine, Users } from 'lucide-react';
+import { Youtube, Library, Heart, ListMusic, Plus, ShieldCheck, LogOut, Trash2, Check, KeyRound, X, BarChart2, Sparkles, Clock, Mic2, Music, Home, Download, RefreshCw, CheckCircle, ExternalLink, Radio, ArrowDownToLine, Users, Watch } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import useAuthStore from '../../store/authStore';
 import useUserDataStore from '../../store/userDataStore';
@@ -12,6 +12,7 @@ import useFeaturedStore from '../../store/useFeaturedStore';
 import useFriendsStore from '../../store/useFriendsStore';
 import useDownloadsStore from '../../store/useDownloadsStore';
 import { updateViaStore } from '../../lib/storeSso';
+import WatchModal from './WatchModal';
 
 const REPO = 'zekicandemiralay/Quarc_Music';
 
@@ -374,6 +375,7 @@ export default function Sidebar({ onNavigate }) {
   const [newName, setNewName] = useState('');
   const [changingPassword, setChangingPassword] = useState(false);
   const [checkingUpdates, setCheckingUpdates] = useState(false);
+  const [pairingWatch, setPairingWatch] = useState(false);
   const navigate = useNavigate();
 
   const nav = (to) => { navigate(to); onNavigate?.(); };
@@ -570,6 +572,9 @@ export default function Sidebar({ onNavigate }) {
         <button onClick={() => setChangingPassword(true)} className="text-zinc-500 hover:text-white transition-colors" title={t('sidebar.changePassword')}>
           <KeyRound size={15} />
         </button>
+        <button onClick={() => setPairingWatch(true)} className="text-zinc-500 hover:text-white transition-colors" title={t('watch.title')}>
+          <Watch size={15} />
+        </button>
         <button onClick={() => setCheckingUpdates(true)} className="text-zinc-500 hover:text-white transition-colors" title={t('updates.title', 'Check for Updates')}>
           <RefreshCw size={15} />
         </button>
@@ -585,6 +590,7 @@ export default function Sidebar({ onNavigate }) {
           covering the screen. */}
       {changingPassword && createPortal(<ChangePasswordModal onClose={() => setChangingPassword(false)} />, document.body)}
       {checkingUpdates && createPortal(<UpdateCheckModal onClose={() => setCheckingUpdates(false)} />, document.body)}
+      {pairingWatch && createPortal(<WatchModal onClose={() => setPairingWatch(false)} />, document.body)}
     </div>
   );
 }

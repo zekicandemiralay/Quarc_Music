@@ -21,6 +21,7 @@ import useFriendsStore from './store/useFriendsStore';
 import useSharedPlaylistsStore from './store/useSharedPlaylistsStore';
 import useDownloadsStore from './store/useDownloadsStore';
 import usePlayerStore from './store/playerStore';
+import { startRemoteControl, stopRemoteControl } from './lib/remoteControl';
 
 function ProtectedRoute({ children, adminOnly = false }) {
   const { user, loading } = useAuthStore();
@@ -82,6 +83,19 @@ export default function App() {
       document.removeEventListener('visibilitychange', refresh);
       window.removeEventListener('focus', refresh);
       window.removeEventListener('online', refresh);
+    };
+  }, [user?.id]);
+
+  // Let a paired watch control this player. Reconnects on coming back to the
+  // app, because a phone drops the connection while it is suspended.
+  useEffect(() => {
+    if (!user) return undefined;
+    const wake = () => { if (document.visibilityState === 'visible') startRemoteControl(); };
+    startRemoteControl();
+    document.addEventListener('visibilitychange', wake);
+    return () => {
+      document.removeEventListener('visibilitychange', wake);
+      stopRemoteControl();
     };
   }, [user?.id]);
 

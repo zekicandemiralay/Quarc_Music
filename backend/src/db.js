@@ -227,6 +227,20 @@ function initDb() {
     );
   `);
 
+  // Watches paired for remote control (routes/remote.js). Only a hash of each
+  // watch's token is kept.
+  database.exec(`
+    CREATE TABLE IF NOT EXISTS remote_devices (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      name TEXT NOT NULL,
+      token_hash TEXT NOT NULL UNIQUE,
+      created_at TEXT DEFAULT (datetime('now')),
+      last_used_at TEXT,
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    );
+  `);
+
   // Collaborative playlists — deliberately a separate, real relational
   // model from the per-user JSON blob personal playlists live in (user_data,
   // data_key='playlists'), which has no owner field at all and can't

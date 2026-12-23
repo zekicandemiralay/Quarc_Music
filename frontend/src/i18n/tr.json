@@ -457,5 +457,17 @@
     "emptySharedPlaylist": "Henüz şarkı yok — kütüphanenizden bir şarkı ekleyin",
     "deletePlaylistConfirm": "\"{{name}}\" listesi, içindeki herkes için silinsin mi? Bu geri alınamaz.",
     "removeSongConfirm": "\"{{title}}\" bu listeden, içindeki herkes için kaldırılsın mı?"
+  },
+  "watch": {
+    "title": "Saat kumandası",
+    "hint": "Garmin saatinizde Quarc Remote uygulamasını açın ve gösterdiği 6 haneli kodu girin.",
+    "code": "6 haneli kod",
+    "pair": "Saati eşleştir",
+    "paired": "Eşleştirildi. Saatiniz hazır.",
+    "badCode": "Kod yanlış ya da süresi dolmuş.",
+    "tooMany": "Çok fazla deneme. Birkaç dakika bekleyin.",
+    "failed": "Bir şeyler ters gitti. Tekrar deneyin.",
+    "pairedOn": "eşleştirme: {{date}}",
+    "remove": "Kaldır"
   }
 }

@@ -200,3 +200,12 @@ A backup holds the database only. **`.env` is deliberately left out** — it con
 See **[README_Users.md](README_Users.md)** for the full user guide.
 
 **Short version:** Users need Tailscale installed and connected. Android users can install the native APK from [Releases](https://github.com/zekicandemiralay/Quarc_Music/releases/latest) for the best experience. Everyone else can open `https://quarcnet0.tail84500c.ts.net:4000` in any browser.
+
+### Garmin watch remote
+
+The Quarc Remote watch app (kept in the GarminNet folder) shows the current song and can play, pause, skip, like and shuffle a list.
+
+1. Open Quarc Remote on the watch. It shows a 6-digit code.
+2. In Quarc Music, open the menu, tap the watch icon next to your name and type the code.
+
+The phone needs Tailscale on, and Quarc Music open on the phone or computer you want to control. Remove a watch in the same dialog.
