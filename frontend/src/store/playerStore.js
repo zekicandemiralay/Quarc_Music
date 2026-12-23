@@ -640,6 +640,7 @@ const usePlayerStore = create((set, get) => ({
     // download completed. See seek() below for the same fix.
     takeOverFromInternetRadio();
     set({ isPlaying: true, waitingForRadio: false }); // optimistic — reverted below if play() rejects
+    if (audio.error) audio.load(); // an earlier load failed (offline): try again
     audio.play().catch(() => set({ isPlaying: false }));
   },
 
@@ -1221,6 +1222,35 @@ try {
     applyMediaSessionMeta(saved.song);
   }
 } catch {}
+
+// ── First-tap unlock (iOS) ───────────────────────────────────────────────────
+// iOS lets audio start only from a tap, until a tap has "unlocked" the element.
+// load() during any tap does that without playing anything, so a paired watch
+// (lib/remoteControl.js) can start music even if no song was started on the
+// phone since the app was opened.
+if (isIOS) {
+  const unlock = () => {
+    // A touch that only scrolled doesn't count as a tap.
+    if (navigator.userActivation && !navigator.userActivation.isActive) return;
+    document.removeEventListener('touchend', unlock, true);
+    document.removeEventListener('click', unlock, true);
+    if (!audio.paused) return; // already playing, so already unlocked
+    const at = audio.currentTime;
+    audio.load();
+    if (at > 0) {
+      // load() goes back to 0:00. Put the position back the same way the
+      // restore above does, so that playing something else cancels it.
+      cancelPendingRestoreSeek();
+      pendingRestoreSeek = () => {
+        audio.currentTime = at;
+        cancelPendingRestoreSeek();
+      };
+      audio.addEventListener('loadedmetadata', pendingRestoreSeek);
+    }
+  };
+  document.addEventListener('touchend', unlock, true);
+  document.addEventListener('click', unlock, true);
+}
 
 export { schedulePreload, startPrebuffering, forgetSongAudio };
 export default usePlayerStore;

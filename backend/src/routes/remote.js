@@ -108,12 +108,13 @@ router.get('/events', requireAuth, (req, res) => {
 });
 
 router.post('/state', requireAuth, (req, res) => {
-  const { playerId, title, artist, playing, liked } = req.body || {};
+  const { playerId, title, artist, playing, liked, downloads } = req.body || {};
   const ok = hub.setState(req.user.id, clip(playerId, 64), {
     title: clip(title, 80),
     artist: clip(artist, 60),
     playing: !!playing,
     liked: !!liked,
+    downloads: Number(downloads) || 0,
   });
   res.json({ ok });
 });
@@ -133,10 +134,14 @@ router.get('/now', requireWatch, (req, res) => {
   res.json({ connected: true, ...state });
 });
 
-// What the watch can start: Liked Songs, the user's playlists, the daily mixes.
+// What the watch can start: Liked Songs, the songs downloaded on the player's
+// device, the user's playlists, the daily mixes.
 router.get('/sources', requireWatch, (req, res) => {
   const userId = req.watch.user_id;
   const items = [{ type: 'liked', id: 'liked', name: 'Liked Songs' }];
+  if (hub.activePlayer(userId)?.state?.downloads > 0) {
+    items.push({ type: 'downloads', id: 'downloads', name: 'Downloaded' });
+  }
 
   const row = getDb()
     .prepare("SELECT data_json FROM user_data WHERE user_id = ? AND data_key = 'playlists'")

@@ -8,6 +8,7 @@ import i18n from '../i18n';
 import usePlayerStore from '../store/playerStore';
 import useUserDataStore from '../store/userDataStore';
 import useMixStore from '../store/useMixStore';
+import useOfflineStore from '../store/useOfflineStore';
 import { apiUrl } from './apiUrl';
 
 const playerId = Math.random().toString(36).slice(2) + Date.now().toString(36);
@@ -34,6 +35,9 @@ function report() {
     artist: currentSong?.artist || '',
     playing: !!currentSong && isPlaying,
     liked: !!currentSong && useUserDataStore.getState().likedSongs.includes(currentSong.id),
+    // Downloads live on this device only, so the watch can offer them only if
+    // the player says it has some.
+    downloads: useOfflineStore.getState().cachedSongs.length,
   };
   const key = JSON.stringify(state);
   if (key === lastSent) return;
@@ -69,6 +73,10 @@ async function playSource(type, id) {
   } else if (type === 'liked') {
     songs = await songsById(useUserDataStore.getState().likedSongs);
     label = i18n.t('library.likedSongs');
+  } else if (type === 'downloads') {
+    await useOfflineStore.getState().hydrateMeta();
+    songs = useOfflineStore.getState().cachedSongs;
+    label = i18n.t('nav.downloaded');
   } else {
     const find = () => useUserDataStore.getState().playlists.find((p) => p.id === id);
     if (!find()) await useUserDataStore.getState().refresh(); // made on another device
@@ -80,13 +88,24 @@ async function playSource(type, id) {
   return null;
 }
 
+// iOS refuses to start audio until something in the app has been tapped, and
+// the player only learns that a moment after asking. Wait before answering.
+async function started() {
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  if (usePlayerStore.getState().isPlaying) return null;
+  return navigator.userActivation?.hasBeenActive ? 'failed' : 'blocked';
+}
+
 async function run({ action, type, list }) {
-  if (action === 'source') return playSource(type, list);
+  if (action === 'source') return (await playSource(type, list)) || started();
   const player = usePlayerStore.getState();
   if (!player.currentSong) return 'nothing';
   if (action === 'toggle') {
-    if (player.isPlaying) player.pause();
-    else player.resume();
+    if (!player.isPlaying) {
+      player.resume();
+      return started();
+    }
+    player.pause();
   } else if (action === 'next') {
     player.next();
   } else if (action === 'prev') {
@@ -129,5 +148,5 @@ export async function startRemoteControl() {
   source = new EventSource(apiUrl(`/api/remote/events?playerId=${playerId}`), { withCredentials: true });
   source.addEventListener('open', () => { lastSent = ''; report(); });
   source.addEventListener('command', onCommand);
-  unsubscribe = [usePlayerStore.subscribe(report), useUserDataStore.subscribe(report)];
+  unsubscribe = [usePlayerStore, useUserDataStore, useOfflineStore].map((store) => store.subscribe(report));
 }
