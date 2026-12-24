@@ -209,3 +209,15 @@ The Quarc Remote watch app (kept in the GarminNet folder) shows the current song
 2. In Quarc Music, open the menu, tap the watch icon next to your name and type the code.
 
 The phone needs Tailscale on, and Quarc Music open on the phone or computer you want to control. Remove a watch in the same dialog.
+
+### Music stored on the watch
+
+The Quarc Music watch app (also in the GarminNet folder) keeps Liked Songs, playlists and mixes on the watch, to play over Bluetooth headphones without the phone. It pairs the same way.
+
+The watch downloads over its own Wi-Fi, which is not on your tailnet, so the server has to offer those routes publicly with [Tailscale Funnel](https://tailscale.com/kb/1223/funnel). Run once on the server, after deploying:
+
+```bash
+sudo tailscale funnel --bg --https=8443 http://127.0.0.1:4080
+```
+
+This makes `https://<server>.<tailnet>.ts.net:8443/api/watch/` reachable from the internet: the lists and songs of the account that paired the watch, and only with that watch's key. Nothing else is served on that port (see `frontend/nginx.conf`). Turn it off with `sudo tailscale funnel --https=8443 off`; removing the watch in the app revokes its key.

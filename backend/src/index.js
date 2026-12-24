@@ -17,6 +17,7 @@ const exportRoutes = require('./routes/export');
 const friendsRoutes = require('./routes/friends');
 const sharedPlaylistsRoutes = require('./routes/sharedPlaylists');
 const remoteRoutes = require('./routes/remote');
+const watchRoutes = require('./routes/watch');
 const remoteHub = require('./services/remoteHub');
 
 const app = express();
@@ -123,6 +124,7 @@ app.use('/api/export', exportRoutes);
 app.use('/api/friends', friendsRoutes);
 app.use('/api/shared-playlists', sharedPlaylistsRoutes);
 app.use('/api/remote', remoteRoutes); // does its own auth: see the file
+app.use('/api/watch', watchRoutes);   // paired watches only; also public, see the file
 
 // Anything a route throws, or hands to next(err), lands here instead of
 // Express's default HTML error page (which leaks a stack trace to the

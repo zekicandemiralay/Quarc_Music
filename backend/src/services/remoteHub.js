@@ -8,7 +8,7 @@ const PAIR_TTL_MS = 5 * 60 * 1000;
 const MAX_PENDING_PAIRINGS = 20;
 const ACK_TIMEOUT_MS = 6000;
 
-const pairings = new Map(); // secret -> { code, expiresAt, token }
+const pairings = new Map(); // secret -> { code, client, expiresAt, token }
 const players = new Map();  // userId -> Map<playerId, player>
 const waiting = new Map();  // commandId -> { userId, resolve }
 
@@ -31,13 +31,13 @@ function findPairing(code) {
 
 // The watch keeps `secret` and shows `code`; only the secret can collect the
 // token, so seeing the code on someone's wrist is not enough to steal it.
-function startPairing() {
+function startPairing(client) {
   prunePairings();
   while (pairings.size >= MAX_PENDING_PAIRINGS) pairings.delete(pairings.keys().next().value);
   let code;
   do { code = String(crypto.randomInt(0, 1000000)).padStart(6, '0'); } while (findPairing(code));
   const secret = crypto.randomBytes(24).toString('base64url');
-  pairings.set(secret, { code, expiresAt: Date.now() + PAIR_TTL_MS, token: null });
+  pairings.set(secret, { code, client, expiresAt: Date.now() + PAIR_TTL_MS, token: null });
   return { code, secret, expiresIn: PAIR_TTL_MS / 1000 };
 }
 

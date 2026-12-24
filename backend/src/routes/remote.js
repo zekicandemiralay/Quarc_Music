@@ -14,36 +14,17 @@ const { getDb } = require('../db');
 const { requireAuth } = require('../middleware/auth');
 const { asyncRoute } = require('../lib/asyncRoute');
 const hub = require('../services/remoteHub');
+const { hashToken, clip, requireWatch } = require('../lib/watch');
 const { generateMixesForUser } = require('../services/mixGenerator');
 
 const PING_MS = 25000; // below nginx's proxy_read_timeout
 const CONFIRM_WINDOW_MS = 10 * 60 * 1000;
 const CONFIRM_LIMIT = 10;
 
-const hashToken = (token) => crypto.createHash('sha256').update(token).digest('hex');
-
-// The watch has little memory and a small screen. Cuts by code point, so a
-// character is never split in half.
-const clip = (text, max) => Array.from(String(text || '')).slice(0, max).join('');
-
-function requireWatch(req, res, next) {
-  const match = /^Bearer (\S+)$/.exec(req.headers.authorization || '');
-  const device = match && getDb()
-    .prepare('SELECT id, user_id FROM remote_devices WHERE token_hash = ?')
-    .get(hashToken(match[1]));
-  if (!device) return res.status(401).json({ error: 'Not paired' });
-  // The watch polls every few seconds; once a minute is precise enough.
-  getDb().prepare(`
-    UPDATE remote_devices SET last_used_at = datetime('now')
-    WHERE id = ? AND (last_used_at IS NULL OR last_used_at < datetime('now', '-1 minute'))
-  `).run(device.id);
-  req.watch = device;
-  next();
-}
-
 // ── Pairing ──────────────────────────────────────────────────────────────────
 
-router.post('/pair/start', (_req, res) => res.json(hub.startPairing()));
+// `client` tells the two watch apps apart in the list of paired watches.
+router.post('/pair/start', (req, res) => res.json(hub.startPairing(req.body?.client)));
 
 router.post('/pair/poll', (req, res) => {
   const pairing = hub.getPairing(req.body?.secret);
@@ -73,7 +54,7 @@ router.post('/pair/confirm', requireAuth, (req, res) => {
   const id = crypto.randomUUID();
   getDb()
     .prepare('INSERT INTO remote_devices (id, user_id, name, token_hash) VALUES (?, ?, ?, ?)')
-    .run(id, req.user.id, 'Garmin watch', hashToken(token));
+    .run(id, req.user.id, pairing.client === 'music' ? 'Garmin watch (music downloads)' : 'Garmin watch', hashToken(token));
   pairing.token = token; // the watch collects it on its next poll
   res.json({ id });
 });
