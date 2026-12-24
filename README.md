@@ -212,6 +212,6 @@ The phone needs Tailscale on, and Quarc Music open on the phone or computer you 
 
 ### Music stored on the watch
 
-`scripts\music.ps1` in the GarminNet folder copies Liked Songs, playlists and mixes from this server to a Garmin watch plugged into the PC, to play over Bluetooth headphones without the phone. It pairs like the watch remote does and appears there as "Garmin watch (music downloads)"; remove it to revoke its key.
+`scripts\music.ps1` in the GarminNet folder copies Liked Songs, playlists, mixes and ready-made collections from this server to a Garmin watch plugged into the PC, to play over Bluetooth headphones without the phone. It pairs like the watch remote does and appears there as "Garmin watch (music downloads)"; remove it to revoke its key.
 
 A Quarc Music watch app that downloads over the watch's Wi-Fi is there too, but not in use: that Wi-Fi is not on your tailnet, and the server is not published to the internet. A sync could only reach it on a home network that resolves the server's Tailscale name to its local address, which has not been tried.

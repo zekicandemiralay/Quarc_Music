@@ -58,6 +58,15 @@ function lists(userId) {
   } catch (err) {
     console.warn('Watch: could not list mixes:', err.message);
   }
+
+  // The ready-made collections everyone sees (routes/featured.js).
+  const featured = db.prepare(
+    'SELECT id, name FROM featured_playlists ORDER BY sort_order, name LIMIT ?').all(MAX_PLAYLISTS);
+  const featuredSongs = db.prepare(
+    'SELECT song_id FROM featured_playlist_songs WHERE playlist_id = ? ORDER BY position');
+  for (const p of featured) {
+    found.push({ type: 'featured', id: p.id, name: p.name, songIds: featuredSongs.all(p.id).map((r) => r.song_id) });
+  }
   return found;
 }
 
