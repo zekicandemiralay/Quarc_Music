@@ -1,10 +1,6 @@
 // Music stored on a Garmin watch (the Quarc Music watch app, in the GarminNet
 // folder): which lists there are, what is in them, and the songs themselves.
 // Every route needs a paired watch's token; pairing is in remote.js.
-//
-// nginx.conf serves exactly these routes on a second port meant for Tailscale
-// Funnel, because the watch downloads over its own Wi-Fi, which can't reach the
-// tailnet. Anything added here is reachable from the internet with that token.
 const express = require('express');
 const fs = require('fs');
 const router = express.Router();

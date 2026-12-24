@@ -110,9 +110,6 @@ services:
       dockerfile: Dockerfile
     ports:
       - "4000:443"
-      # Watch music downloads, for `tailscale funnel` (see nginx.conf). Plain
-      # HTTP, reachable from this machine only.
-      - "127.0.0.1:4080:8080"
     volumes:
       - /var/lib/tailscale/certs:/etc/nginx/ssl:ro
     depends_on:
